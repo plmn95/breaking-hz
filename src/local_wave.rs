@@ -2,13 +2,12 @@ use breaking_hz::local::{BeatGrid, Stereo};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-const OVERVIEW_BINS: usize = 256;
 const LEVELS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 pub struct LocalWave {
     peaks: Vec<f32>,
     frames_per_peak: usize,
-    overview: Vec<f32>,
+    cumulative_level: Vec<f64>,
 }
 
 impl LocalWave {
@@ -24,18 +23,17 @@ impl LocalWave {
                     .fold(0.0, f32::max)
             })
             .collect();
-        let bins = peaks.len().min(OVERVIEW_BINS);
-        let overview = (0..bins)
-            .map(|bin| {
-                let start = bin * peaks.len() / bins;
-                let end = (bin + 1) * peaks.len() / bins;
-                mean(&peaks[start..end])
-            })
-            .collect();
+        let mut cumulative_level = Vec::with_capacity(peaks.len() + 1);
+        cumulative_level.push(0.0);
+        let mut total = 0.0;
+        for (window, &peak) in samples.chunks(frames_per_peak).zip(&peaks) {
+            total += f64::from(peak) * window.len() as f64;
+            cumulative_level.push(total);
+        }
         Self {
             peaks,
             frames_per_peak,
-            overview,
+            cumulative_level,
         }
     }
 
@@ -49,14 +47,27 @@ impl LocalWave {
         let width = usize::from(width);
         let playhead = (cursor.min(length - 1) * width / length).min(width - 1);
         Line::from_iter((0..width).map(|column| {
-            let start = column * self.overview.len() / width;
-            let end = ((column + 1) * self.overview.len() / width).max(start + 1);
+            let start = (column * length).div_ceil(width);
+            let end = ((column + 1) * length).div_ceil(width);
+            let average = if start < end {
+                ((self.level_through(end) - self.level_through(start)) / (end - start) as f64)
+                    as f32
+            } else {
+                0.0
+            };
             let mut style = Style::default().fg(color);
             if column == playhead {
                 style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
             }
-            Span::styled(level(mean(&self.overview[start..end])), style)
+            Span::styled(level(average), style)
         }))
+    }
+
+    fn level_through(&self, frame: usize) -> f64 {
+        let bin = frame / self.frames_per_peak;
+        let offset = frame % self.frames_per_peak;
+        self.cumulative_level[bin]
+            + f64::from(self.peaks.get(bin).copied().unwrap_or_default()) * offset as f64
     }
 
     pub fn detail(
@@ -109,10 +120,28 @@ impl LocalWave {
     }
 }
 
-fn mean(values: &[f32]) -> f32 {
-    values.iter().sum::<f32>() / values.len() as f32
-}
-
 fn level(amplitude: f32) -> &'static str {
     LEVELS[(amplitude.clamp(0.0, 1.0) * 8.0).ceil() as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_places_a_partial_peak_at_the_actual_final_frame() {
+        let mut samples = [[0.0; 2]; 41];
+        samples[40] = [1.0; 2];
+        let wave = LocalWave::new(&samples, 8_000);
+        let row = wave.overview(64, samples.len(), 40, Color::Cyan);
+        assert!(row.spans[..62].iter().all(|span| span.content == " "));
+        assert_eq!(row.spans[62].content, "█");
+        assert!(
+            row.spans[62]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(row.spans[63].content, " ");
+    }
 }

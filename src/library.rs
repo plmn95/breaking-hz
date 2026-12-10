@@ -383,19 +383,13 @@ impl Library {
         );
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(
-                    if browse
-                        && footer.height == 1
-                        && !notice.is_empty()
-                        && !matches!(self.focus, Focus::Search)
-                    {
-                        notice.as_str()
-                    } else {
-                        &hint
-                    },
-                ),
+                Line::from(hint),
                 Line::from("A: A Play S Cue D Arm G Grid"),
-                Line::from("B: J Play K Cue L Arm H Grid"),
+                Line::from(if browse && footer.height == 1 && !notice.is_empty() {
+                    notice.as_str()
+                } else {
+                    "B: J Play K Cue L Arm H Grid"
+                }),
             ]),
             header,
         );
@@ -621,6 +615,15 @@ mod tests {
         assert_eq!(row(&playing, 4), row(&playing, 8));
         check_grid(&playing, 5, 123_456, cursor);
         check_grid(&playing, 9, 180_000, cursor);
+
+        library.focus = Focus::Search;
+        library.notice = "B load failed: Invalid WAV".into();
+        let searching = display(&library, 36, 12, cursor, true);
+        assert!(row(&searching, 0).contains("Search >"));
+        assert!(row(&searching, 2).contains("B load failed: Invalid WAV"));
+        assert!(row(&searching, 11).starts_with("> Bass.wav"));
+        library.focus = Focus::Results;
+        library.notice.clear();
 
         let wide = display(&library, 64, 16, cursor, true);
         check_grid(&wide, 5, 123_456, cursor);
