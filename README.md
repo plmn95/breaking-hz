@@ -55,7 +55,7 @@ roll playing.
    rehearse from the beginning.
 
 The output device's rendered frame count drives the playhead. The audio
-callback reads taps at the start of each buffer and can switch decks at any
+callback reads taps at the start of each buffer and can start deck B at any
 frame in that buffer. A tap received by the callback exactly on a downbeat
 targets the following bar.
 
@@ -77,4 +77,7 @@ that the roll keeps playing, the waveform view returns, the bass enters on
 the queued downbeat, the cuts are clean, and quitting returns to a usable
 shell.
 
-Live playback and listening checks for the mixer are pending.
+On macOS, an eight-bar Rex rehearsal verified the overlap, bass swap, fade
+to B alone and roll display at 36 × 12. Ghostty also verified mixer input.
+Both restored the terminal settings on quit. Live Linux Ghostty playback
+and a listening check on headphones or speakers are pending.

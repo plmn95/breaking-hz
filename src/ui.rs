@@ -128,8 +128,8 @@ fn draw(
     if area.height < 12 || area.width < 36 {
         frame.render_widget(
             Paragraph::new(
-                "Resize to 36 × 12.
-R Capture H Halve B Queue Q Quit
+                "Q Quit · Resize to 36 × 12.
+R Capture H Halve B Queue
 A Vol Z/X Low C/V
 B Vol U/I Low O/P",
             ),
@@ -152,7 +152,11 @@ B Vol U/I Low O/P",
     let position = if queue_full {
         "Tap dropped. Try again.".to_owned()
     } else {
-        format!("Breaking Hz  {BPM} BPM  Bar {} Beat {}", bar + 1, beat + 1)
+        format!(
+            "Bar {} Beat {}  ·  {BPM} BPM  ·  Breaking Hz",
+            bar + 1,
+            beat + 1
+        )
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -163,7 +167,7 @@ B Vol U/I Low O/P",
     );
 
     let live_status = |channel: ChannelStatus| {
-        if channel.fader == 0 {
+        if !channel.fader_open {
             "Silent"
         } else {
             "Audible"
@@ -171,7 +175,7 @@ B Vol U/I Low O/P",
     };
     let a_status = live_status(channels[0]);
     let roll_status = state.capture.map_or_else(String::new, |capture| {
-        format!(" · Beat {} 1/{}", capture + 1, state.division)
+        format!("  Beat {} 1/{}", capture + 1, state.division)
     });
     let b_status = if state.bass {
         live_status(channels[1]).to_owned()
@@ -215,7 +219,15 @@ B Vol U/I Low O/P",
         deck_b,
         (
             format!(" B Bassline · {b_status} "),
-            mixer_line(channels[1], "U/I", "O/P", Color::Magenta),
+            mixer_line(
+                ChannelStatus {
+                    level: if state.bass { channels[1].level } else { 0 },
+                    ..channels[1]
+                },
+                "U/I",
+                "O/P",
+                Color::Magenta,
+            ),
         ),
     );
 }
@@ -370,41 +382,32 @@ mod tests {
         assert!(row(terminal.backend(), 0).contains("Resize"));
 
         terminal.backend_mut().resize(36, 12);
-        snapshot.frame = grid.bar() as u64;
+        snapshot.frame = 1_000 * grid.bar() as u64;
+        let channels = [
+            ChannelStatus {
+                fader: 100,
+                fader_open: true,
+                ..ChannelStatus::default()
+            },
+            ChannelStatus::default(),
+        ];
         terminal
-            .draw(|frame| {
-                draw(
-                    frame,
-                    grid,
-                    &waves,
-                    snapshot,
-                    [ChannelStatus::default(); 2],
-                    false,
-                )
-            })
+            .draw(|frame| draw(frame, grid, &waves, snapshot, channels, false))
             .unwrap();
         assert!(row(terminal.backend(), 2).contains("Beat 4 1/4"));
-        assert!(row(terminal.backend(), 7).contains("Queued · Bar 2"));
+        assert!(row(terminal.backend(), 7).contains("Queued · Bar 1001"));
 
         snapshot.frame += 1;
         snapshot.queued = false;
         snapshot.bass = true;
         terminal
-            .draw(|frame| {
-                draw(
-                    frame,
-                    grid,
-                    &waves,
-                    snapshot,
-                    [ChannelStatus::default(); 2],
-                    false,
-                )
-            })
+            .draw(|frame| draw(frame, grid, &waves, snapshot, channels, false))
             .unwrap();
         assert!(row(terminal.backend(), 7).contains("B Bassline · Silent"));
         assert!(row(terminal.backend(), 2).contains("Beat 4 1/4"));
+        assert!(row(terminal.backend(), 0).contains("Bar 1001 Beat 1"));
         assert!(row(terminal.backend(), 1).contains("B Queue Q Quit"));
-        assert!(row(terminal.backend(), 5).contains("Vol Z/X   0 Low C/V   0"));
+        assert!(row(terminal.backend(), 5).contains("Vol Z/X 100 Low C/V   0"));
         assert!(row(terminal.backend(), 10).contains("Vol U/I   0 Low O/P   0"));
     }
 }

@@ -102,12 +102,14 @@ pub struct ChannelStatus {
     pub fader: u8,
     pub bass_eq: u8,
     pub level: u8,
+    pub fader_open: bool,
 }
 
 impl ChannelStatus {
     pub fn encode_pair(channels: [Self; 2]) -> u64 {
         let encode = |channel: Self| {
             u64::from(channel.fader)
+                | (u64::from(channel.fader_open) << 7)
                 | (u64::from(channel.bass_eq) << 8)
                 | (u64::from(channel.level) << 16)
         };
@@ -116,7 +118,8 @@ impl ChannelStatus {
 
     pub fn decode_pair(word: u64) -> [Self; 2] {
         let decode = |word: u64| Self {
-            fader: word as u8,
+            fader: (word & 0x7f) as u8,
+            fader_open: word & 0x80 != 0,
             bass_eq: (word >> 8) as u8,
             level: (word >> 16) as u8,
         };
@@ -157,13 +160,16 @@ impl Channel {
         // Subtract a variable amount of the low-pass signal for a low shelf.
         self.low += (input - self.low) * mixer.low_pass;
         let output = (input - (1.0 - self.bass) * self.low) * self.gain;
-        self.peak = output.abs().max(self.peak * mixer.meter_decay);
+        let peak = output.abs().max(self.peak * mixer.meter_decay);
+        // Half a percentage point is the lowest peak the meter can display.
+        self.peak = if peak < 0.005 { 0.0 } else { peak };
         output
     }
 
     fn status(&self) -> ChannelStatus {
         ChannelStatus {
             fader: self.fader,
+            fader_open: self.gain > 0.0,
             bass_eq: self.bass_eq,
             level: (self.peak.clamp(0.0, 1.0) * 100.0).round() as u8,
         }

@@ -9,6 +9,15 @@ fn render(engine: &mut Engine, output: &mut Vec<f32>, until: usize, buffer: usiz
     }
 }
 
+#[track_caller]
+fn assert_sample(frame: usize, actual: f32, expected: f32, rate: u32, buffer: usize) {
+    assert!(
+        actual == expected,
+        "frame {frame} ({rate} Hz, buffer {buffer}): expected {expected:?}, actual {actual:?}, difference {difference:?}",
+        difference = actual - expected
+    );
+}
+
 fn transition(sample_rate: u32, buffer: usize, marked_downbeat: bool) {
     let grid = Grid::new(sample_rate);
     let downbeat = sample_rate as usize * 2;
@@ -25,12 +34,9 @@ fn transition(sample_rate: u32, buffer: usize, marked_downbeat: bool) {
 
     let fourth_beat = (sample_rate as usize * 3).div_ceil(2);
     render(&mut engine, &mut output, fourth_beat + 100, buffer);
-    assert!(
-        output
-            .iter()
-            .zip(&a)
-            .all(|(&mixed, &source)| mixed == 0.5 * source)
-    );
+    for (frame, &mixed) in output.iter().enumerate() {
+        assert_sample(frame, mixed, 0.5 * a[frame], sample_rate, buffer);
+    }
     engine.command(Command::Capture {
         displayed_frame: engine.snapshot().played_frame(),
     });
@@ -46,7 +52,13 @@ fn transition(sample_rate: u32, buffer: usize, marked_downbeat: bool) {
     let quarter = (downbeat - fourth_beat).div_ceil(4);
     let queue_frame = fourth_beat + quarter + 1;
     render(&mut engine, &mut output, queue_frame, buffer);
-    assert_eq!(output[fourth_beat + quarter], 0.0);
+    assert_sample(
+        fourth_beat + quarter,
+        output[fourth_beat + quarter],
+        0.0,
+        sample_rate,
+        buffer,
+    );
     let queue_frame = downbeat - if buffer == 1 { 1 } else { 17 };
     render(&mut engine, &mut output, queue_frame, buffer);
     engine.command(Command::Queue);
@@ -59,8 +71,8 @@ fn transition(sample_rate: u32, buffer: usize, marked_downbeat: bool) {
     assert!(!engine.snapshot().queued);
     assert_eq!(engine.snapshot().capture, Some(3));
     assert_eq!(engine.snapshot().division, 4);
-    assert_eq!(output[downbeat - 1], 0.0);
-    assert_eq!(output[downbeat], 0.5 * b[0]);
+    assert_sample(downbeat - 1, output[downbeat - 1], 0.0, sample_rate, buffer);
+    assert_sample(downbeat, output[downbeat], 0.5 * b[0], sample_rate, buffer);
 
     for (frame, &mixed) in output.iter().enumerate().skip(downbeat) {
         let phase = frame % downbeat;
@@ -73,10 +85,7 @@ fn transition(sample_rate: u32, buffer: usize, marked_downbeat: bool) {
         let slice_end = (length * (slice + 1)).div_ceil(4);
         let gain = grid.edge_gain(phase - start - slice_start, slice_end - slice_start);
         let expected = 0.5 * (a[roll.source_frame()] * gain + b[phase]);
-        assert_eq!(
-            mixed, expected,
-            "frame {frame}, rate {sample_rate}, buffer {buffer}"
-        );
+        assert_sample(frame, mixed, expected, sample_rate, buffer);
         assert!(mixed.abs() <= 1.0);
     }
 
@@ -84,7 +93,13 @@ fn transition(sample_rate: u32, buffer: usize, marked_downbeat: bool) {
     // from the same snare source frame.
     for slice in 1..4 {
         let start = fourth_beat + ((downbeat - fourth_beat) * slice).div_ceil(4);
-        assert_eq!(output[start + 400], 0.5 * a[fourth_beat + 400]);
+        assert_sample(
+            start + 400,
+            output[start + 400],
+            0.5 * a[fourth_beat + 400],
+            sample_rate,
+            buffer,
+        );
     }
     assert_eq!(
         engine.snapshot(),
@@ -129,8 +144,13 @@ fn a_tap_observed_on_a_downbeat_queues_the_following_bar() {
     render(&mut engine, &mut output, 2 * bar - 1, 257);
     engine.command(Command::Queue);
     engine.render(4, |sample| output.push(sample));
-    assert_eq!(output[bar], 0.125);
-    assert_eq!(&output[2 * bar - 1..], &[0.125, 0.375, 0.375, 0.375]);
+    assert_sample(bar, output[bar], 0.125, 8_000, 257);
+    let start = 2 * bar - 1;
+    let expected = [0.125, 0.375, 0.375, 0.375];
+    assert_eq!(output.len() - start, expected.len());
+    for (offset, sample) in expected.into_iter().enumerate() {
+        assert_sample(start + offset, output[start + offset], sample, 8_000, 4);
+    }
 }
 
 #[test]
@@ -205,6 +225,7 @@ fn independent_faders_ramp_to_nominal_and_silence_with_live_meters() {
         ChannelStatus {
             fader: 100,
             bass_eq: 100,
+            fader_open: true,
             level: 80
         }
     );
@@ -216,8 +237,10 @@ fn independent_faders_ramp_to_nominal_and_silence_with_live_meters() {
     adjust(&mut engine, Command::Fader(Deck::A, Step::Down));
     let first = last_sample(&mut engine, 1);
     assert!(first < 0.6 && first > 0.59);
+    assert!(engine.channel_status()[0].fader_open);
     assert_eq!(last_sample(&mut engine, 200), 0.4);
     assert_eq!(engine.channel_status()[0].fader, 0);
+    assert!(!engine.channel_status()[0].fader_open);
     assert_eq!(engine.channel_status()[1].level, 80);
     adjust(&mut engine, Command::Fader(Deck::B, Step::Down));
     assert_eq!(last_sample(&mut engine, bar + 77), 0.0);
