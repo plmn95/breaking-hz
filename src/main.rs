@@ -169,7 +169,13 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 };
                 if let Command::Cue(deck) = command {
                     if !engine.cue(deck) {
-                        state.refused_cues.fetch_or(1 << deck as usize, Relaxed);
+                        let index = deck as usize;
+                        let reason = if engine.track_positions()[1 - index].armed {
+                            4
+                        } else {
+                            1 << index
+                        };
+                        state.refused_cues.fetch_or(reason, Relaxed);
                     }
                 } else {
                     engine.command(command);

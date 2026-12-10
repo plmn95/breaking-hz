@@ -336,15 +336,19 @@ impl Engine {
         true
     }
 
-    /// Returns false if cueing would interrupt an on-air or unmuted armed deck.
+    /// Returns false if cueing would interrupt playback or a pending launch.
     pub fn cue(&mut self, deck: Deck) -> bool {
         if let Some(local) = &mut self.local
             && self.stop_left.is_none()
         {
             let index = deck as usize;
-            let position = local.positions()[index];
+            let positions = local.positions();
+            let position = positions[index];
             let channel = &self.channels[index];
-            if (position.playing || position.armed) && (channel.gain > 0.0 || channel.fader > 0) {
+            if positions[1 - index].armed
+                || ((position.playing || position.armed)
+                    && (channel.gain > 0.0 || channel.fader > 0))
+            {
                 return false;
             }
             local.cue(deck);

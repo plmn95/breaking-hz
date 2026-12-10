@@ -184,3 +184,23 @@ fn loading_waits_for_an_open_decks_eq_tail_to_decay() {
     engine.render_stereo(1000, |_| {});
     assert!(engine.load(Deck::A, &mut b));
 }
+
+#[test]
+fn cue_cannot_stop_a_muted_deck_that_drives_a_pending_launch() {
+    let grid = Grid::new(DEVICE);
+    let mut engine = Engine::local(grid);
+    assert!(engine.load(Deck::A, &mut vec![[0.25; 2]; grid.bar() * 2]));
+    assert!(engine.load(Deck::B, &mut vec![[0.5; 2]; grid.bar()]));
+    engine.command(Command::SetGrid(Deck::A, 120_000, 0));
+    engine.command(Command::Play(Deck::A));
+    fader(&mut engine, Deck::A, Step::Down);
+    engine.render_stereo(1200, |_| {});
+    assert!(!engine.channel_status()[0].fader_open);
+    engine.command(Command::Arm(Deck::B));
+    assert!(!engine.cue(Deck::A));
+    assert!(engine.track_positions()[0].playing);
+    assert!(engine.track_positions()[1].armed);
+    engine.render_stereo(grid.bar() - 1199, |_| {});
+    assert!(engine.track_positions()[1].playing);
+    assert!(engine.cue(Deck::A));
+}

@@ -147,6 +147,9 @@ impl Library {
                 return Err("Audio output stopped. Check the default device and restart.".into());
             }
             match audio.refused_cues.swap(0, Relaxed) {
+                blocked if blocked & 4 != 0 => {
+                    self.notice = "Wait for the armed deck to start".into()
+                }
                 1 => self.notice = Self::cue_notice(Deck::A),
                 2 => self.notice = Self::cue_notice(Deck::B),
                 3 => self.notice = "Lower A/B faders before cue".into(),
@@ -419,7 +422,7 @@ impl Library {
                         self.notice = format!("{} loaded {}", deck_name(load.deck), load.name);
                         return;
                     }
-                    if matches!(self.focus, Focus::Playback) {
+                    if matches!(self.focus, Focus::Playback) && self.help_scroll.is_none() {
                         self.focus = Focus::Results;
                     }
                     self.notice = if result.armed {
@@ -514,7 +517,7 @@ impl Library {
             Constraint::Length(3),
             Constraint::Length(deck_height),
             Constraint::Length(deck_height),
-            Constraint::Min(u16::from(browse)),
+            Constraint::Min(1),
         ])
         .areas(area);
         let notice = self.loading.as_ref().map_or_else(
@@ -792,6 +795,13 @@ mod tests {
         library.focus = Focus::Results;
         library.notice.clear();
 
+        library.focus = Focus::Playback;
+        library.notice = "B load failed: Invalid WAV".into();
+        let footer_at_fourteen = display(&mut library, 36, 14, cursor, true);
+        assert!(row(&footer_at_fourteen, 13).contains("B load failed: Invalid WAV"));
+        library.focus = Focus::Results;
+        library.notice.clear();
+
         let wide = display(&mut library, 64, 16, cursor, true);
         check_grid(&wide, 5, 123_456, cursor);
         check_grid(&wide, 10, 180_000, cursor);
@@ -906,6 +916,8 @@ mod tests {
         engine.command(Command::Play(Deck::A));
         let accepted = engine.load(deck, &mut buffer);
         assert!(!accepted);
+        key(&mut library, &mut commands, KeyCode::Char('?'));
+        assert!(library.help_scroll.is_some());
         assert!(
             replies
                 .push(LoadResult {
@@ -916,6 +928,10 @@ mod tests {
                 .is_ok()
         );
         library.poll_load(&mut loads, &mut results);
+        key(&mut library, &mut commands, KeyCode::Esc);
+        assert!(matches!(library.focus, Focus::Playback));
+        assert!(draw(&mut library, playing).contains("Lower A fader to 0 to load"));
+        key(&mut library, &mut commands, KeyCode::Tab);
         assert!(matches!(library.focus, Focus::Results));
         assert_eq!(library.query, "c's 3rd ?");
         assert_eq!(library.selected, 1);
