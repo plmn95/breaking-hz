@@ -30,10 +30,24 @@ impl Waveform {
         }))
     }
 
-    fn line(&self, width: u16, grid: Grid, deck: DeckView) -> Line<'static> {
+    pub fn stereo(samples: &[[f32; 2]]) -> Self {
+        Self(std::array::from_fn(|column| {
+            let start = column * samples.len() / WAVE_COLUMNS;
+            let end = ((column + 1) * samples.len() / WAVE_COLUMNS).max(start + 1);
+            samples[start..end]
+                .iter()
+                .flat_map(|frame| frame.iter())
+                .map(|sample| sample.abs())
+                .fold(0.0, f32::max)
+        }))
+    }
+
+    pub(crate) fn line(&self, width: u16, length: usize, deck: DeckView) -> Line<'static> {
         let width = width as usize;
         let glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-        let to_column = |frame: usize| frame * width / grid.bar();
+        let to_column = |frame: usize| {
+            (frame.saturating_mul(width) / length.max(1)).min(width.saturating_sub(1))
+        };
         let playhead = deck.phase.map(to_column);
         let highlighted = deck
             .loop_region
@@ -59,11 +73,11 @@ impl Waveform {
     }
 }
 
-struct DeckView {
-    color: Color,
-    phase: Option<usize>,
-    loop_region: Option<Range<usize>>,
-    queued: bool,
+pub(crate) struct DeckView {
+    pub(crate) color: Color,
+    pub(crate) phase: Option<usize>,
+    pub(crate) loop_region: Option<Range<usize>>,
+    pub(crate) queued: bool,
 }
 
 pub fn run(
@@ -101,19 +115,28 @@ pub fn run(
                 },
                 KeyCode::Char('h') => Command::Halve,
                 KeyCode::Char('b') => Command::Queue,
-                KeyCode::Char('z') => Command::Fader(Deck::A, Step::Down),
-                KeyCode::Char('x') => Command::Fader(Deck::A, Step::Up),
-                KeyCode::Char('c') => Command::BassEq(Deck::A, Step::Down),
-                KeyCode::Char('v') => Command::BassEq(Deck::A, Step::Up),
-                KeyCode::Char('u') => Command::Fader(Deck::B, Step::Down),
-                KeyCode::Char('i') => Command::Fader(Deck::B, Step::Up),
-                KeyCode::Char('o') => Command::BassEq(Deck::B, Step::Down),
-                KeyCode::Char('p') => Command::BassEq(Deck::B, Step::Up),
-                _ => continue,
+                _ => match mixer_command(code) {
+                    Some(command) => command,
+                    None => continue,
+                },
             };
             queue_full = commands.push(command).is_err();
         }
     }
+}
+
+pub fn mixer_command(code: KeyCode) -> Option<Command> {
+    Some(match code {
+        KeyCode::Char('z') => Command::Fader(Deck::A, Step::Down),
+        KeyCode::Char('x') => Command::Fader(Deck::A, Step::Up),
+        KeyCode::Char('c') => Command::BassEq(Deck::A, Step::Down),
+        KeyCode::Char('v') => Command::BassEq(Deck::A, Step::Up),
+        KeyCode::Char('u') => Command::Fader(Deck::B, Step::Down),
+        KeyCode::Char('i') => Command::Fader(Deck::B, Step::Up),
+        KeyCode::Char('o') => Command::BassEq(Deck::B, Step::Down),
+        KeyCode::Char('p') => Command::BassEq(Deck::B, Step::Up),
+        _ => return None,
+    })
 }
 
 fn draw(
@@ -233,7 +256,7 @@ B Vol U/I Low O/P",
     );
 }
 
-fn mixer_line(
+pub(crate) fn mixer_line(
     channel: ChannelStatus,
     volume_keys: &str,
     eq_keys: &str,
@@ -269,7 +292,7 @@ fn waveform(
     }
     frame.render_widget(
         Paragraph::new(vec![
-            wave.line(inner.width, grid, deck),
+            wave.line(inner.width, grid.bar(), deck),
             Line::from(beats.into_iter().collect::<String>()),
             mixer,
         ]),

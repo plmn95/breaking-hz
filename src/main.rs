@@ -1,6 +1,8 @@
+mod library;
 mod ui;
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
@@ -10,10 +12,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use breaking_hz::demo;
-use breaking_hz::engine::{ChannelStatus, Command, Engine, Grid, Snapshot};
+use breaking_hz::engine::{ChannelStatus, Command, Deck, Engine, Grid, Snapshot};
+use breaking_hz::local::Stereo;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, I24, SampleFormat, SizedSample};
-use rtrb::{Consumer, RingBuffer};
+use rtrb::{Consumer, Producer, RingBuffer};
 
 const COMMAND_CAPACITY: usize = 32;
 
@@ -21,12 +24,31 @@ const COMMAND_CAPACITY: usize = 32;
 struct AudioState {
     snapshot: AtomicU64,
     channels: AtomicU64,
+    tracks: [AtomicU64; 2],
     failed: AtomicBool,
     stop: AtomicBool,
     drain_micros: AtomicU64,
 }
 
+struct LoadResult {
+    accepted: bool,
+    buffer: Vec<Stereo>,
+}
+
+struct AudioInputs {
+    commands: Consumer<Command>,
+    loads: Consumer<(Deck, Vec<Stereo>)>,
+    results: Producer<LoadResult>,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let folder = args.next().map(PathBuf::from);
+    if args.next().is_some() {
+        return Err("Usage: breaking-hz [music-folder]".into());
+    }
+    let library = folder.map(library::Library::open).transpose()?;
+
     let device = cpal::default_host()
         .default_output_device()
         .ok_or("No default audio output device")?;
@@ -39,10 +61,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("The default device needs at least 8 kHz and one output channel".into());
     }
     let grid = Grid::new(config.sample_rate);
-    let (a, b) = demo::loops(config.sample_rate);
-    let waves = [ui::Waveform::new(&a), ui::Waveform::new(&b)];
-    let engine = Engine::new(grid, a, b);
+    let (engine, waves) = if library.is_some() {
+        (Engine::local(grid), None)
+    } else {
+        let (a, b) = demo::loops(config.sample_rate);
+        let waves = [ui::Waveform::new(&a), ui::Waveform::new(&b)];
+        (Engine::new(grid, a, b), Some(waves))
+    };
+    let sample_rate = config.sample_rate;
     let (commands, receive) = RingBuffer::new(COMMAND_CAPACITY);
+    let (loads, pending) = RingBuffer::new(1);
+    let (completed, results) = RingBuffer::new(1);
+    let inputs = AudioInputs {
+        commands: receive,
+        loads: pending,
+        results: completed,
+    };
     let state = Arc::new(AudioState {
         snapshot: AtomicU64::new(engine.snapshot().encode()),
         channels: AtomicU64::new(ChannelStatus::encode_pair(engine.channel_status())),
@@ -51,7 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     macro_rules! output {
         ($sample:ty) => {
-            stream::<$sample>(&device, config, engine, receive, Arc::clone(&state))
+            stream::<$sample>(&device, config, engine, inputs, Arc::clone(&state))
         };
     }
     let stream = match format {
@@ -75,7 +109,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     stream
         .play()
         .map_err(|error| format!("Could not start the default audio output stream: {error}"))?;
-    let result = ui::run(&mut terminal, grid, &waves, &state, commands);
+    let result = match (library, waves) {
+        (Some(library), _) => {
+            library.run(&mut terminal, sample_rate, &state, commands, loads, results)
+        }
+        (_, Some(waves)) => ui::run(&mut terminal, grid, &waves, &state, commands),
+        _ => unreachable!(),
+    };
 
     state.stop.store(true, Relaxed);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -106,7 +146,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut engine: Engine,
-    mut commands: Consumer<Command>,
+    mut inputs: AudioInputs,
     state: Arc<AudioState>,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = config.channels as usize;
@@ -120,17 +160,38 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 engine.command(Command::Stop);
             }
             for _ in 0..COMMAND_CAPACITY {
-                let Ok(command) = commands.pop() else { break };
+                let Ok(command) = inputs.commands.pop() else {
+                    break;
+                };
                 engine.command(command);
             }
 
+            // Reserve the return slot before taking ownership of either buffer.
+            let load_result = if let Ok(slot) = inputs.results.write_chunk_uninit(1)
+                && let Ok((deck, mut buffer)) = inputs.loads.pop()
+            {
+                let accepted = engine.load(deck, &mut buffer);
+                Some((slot, LoadResult { accepted, buffer }))
+            } else {
+                None
+            };
+
             let mut frames = output.chunks_mut(channels);
             let frame_count = frames.len();
-            engine.render(frame_count, |sample| {
+            engine.render_stereo(frame_count, |[left, right]| {
                 if let Some(frame) = frames.next() {
-                    frame.fill(T::from_sample(sample));
+                    if channels == 1 {
+                        frame[0] = T::from_sample((left + right) * 0.5);
+                    } else {
+                        frame[0] = T::from_sample(left);
+                        frame[1] = T::from_sample(right);
+                        frame[2..].fill(T::from_sample(0.0));
+                    }
                 }
             });
+            for (slot, position) in state.tracks.iter().zip(engine.track_positions()) {
+                slot.store(position.encode(), Relaxed);
+            }
             let snapshot = engine.snapshot();
             if snapshot.stopped && !drained {
                 // Keep the stream alive while the device plays the submitted fade.
@@ -147,6 +208,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 .channels
                 .store(ChannelStatus::encode_pair(engine.channel_status()), Relaxed);
             state.snapshot.store(snapshot.encode(), Release);
+            if let Some((slot, result)) = load_result {
+                slot.fill_from_iter(std::iter::once(result));
+            }
         },
         move |error| {
             if !matches!(
