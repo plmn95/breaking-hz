@@ -1,9 +1,9 @@
 use std::error::Error;
 use std::ops::Range;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::time::Duration;
 
-use breaking_hz::engine::{BEATS, BPM, Command, Grid, Snapshot};
+use breaking_hz::engine::{BEATS, BPM, ChannelStatus, Command, Deck, Grid, Snapshot, Step};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -30,7 +30,7 @@ impl Waveform {
         }))
     }
 
-    fn line(&self, width: u16, grid: Grid, deck: Deck) -> Line<'static> {
+    fn line(&self, width: u16, grid: Grid, deck: DeckView) -> Line<'static> {
         let width = width as usize;
         let glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
         let to_column = |frame: usize| frame * width / grid.bar();
@@ -59,7 +59,7 @@ impl Waveform {
     }
 }
 
-struct Deck {
+struct DeckView {
     color: Color,
     phase: Option<usize>,
     loop_region: Option<Range<usize>>,
@@ -79,14 +79,19 @@ pub fn run(
             return Err("Audio output stopped. Check the default device and restart.".into());
         }
 
-        let snapshot = Snapshot::decode(audio.snapshot.load(Relaxed));
-        terminal.draw(|frame| draw(frame, grid, waves, snapshot, queue_full))?;
+        let snapshot = Snapshot::decode(audio.snapshot.load(Acquire));
+        let channels = ChannelStatus::decode_pair(audio.channels.load(Relaxed));
+        terminal.draw(|frame| draw(frame, grid, waves, snapshot, channels, queue_full))?;
 
         if event::poll(Duration::from_millis(20))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            let command = match key.code {
+            let code = match key.code {
+                KeyCode::Char(character) => KeyCode::Char(character.to_ascii_lowercase()),
+                code => code,
+            };
+            let command = match code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
@@ -96,6 +101,14 @@ pub fn run(
                 },
                 KeyCode::Char('h') => Command::Halve,
                 KeyCode::Char('b') => Command::Queue,
+                KeyCode::Char('z') => Command::Fader(Deck::A, Step::Down),
+                KeyCode::Char('x') => Command::Fader(Deck::A, Step::Up),
+                KeyCode::Char('c') => Command::BassEq(Deck::A, Step::Down),
+                KeyCode::Char('v') => Command::BassEq(Deck::A, Step::Up),
+                KeyCode::Char('u') => Command::Fader(Deck::B, Step::Down),
+                KeyCode::Char('i') => Command::Fader(Deck::B, Step::Up),
+                KeyCode::Char('o') => Command::BassEq(Deck::B, Step::Down),
+                KeyCode::Char('p') => Command::BassEq(Deck::B, Step::Up),
                 _ => continue,
             };
             queue_full = commands.push(command).is_err();
@@ -103,18 +116,32 @@ pub fn run(
     }
 }
 
-fn draw(frame: &mut Frame, grid: Grid, waves: &[Waveform; 2], state: Snapshot, queue_full: bool) {
+fn draw(
+    frame: &mut Frame,
+    grid: Grid,
+    waves: &[Waveform; 2],
+    state: Snapshot,
+    channels: [ChannelStatus; 2],
+    queue_full: bool,
+) {
     let area = frame.area();
     if area.height < 12 || area.width < 36 {
-        frame.render_widget(Paragraph::new("Resize to 36 × 12. Q quits."), area);
+        frame.render_widget(
+            Paragraph::new(
+                "Q Quit · Resize to 36 × 12.
+R Capture H Halve B Queue
+A Vol Z/X Low C/V
+B Vol U/I Low O/P",
+            ),
+            area,
+        );
         return;
     }
 
-    let [header, a, b, controls] = Layout::vertical([
+    let [header, a, b] = Layout::vertical([
         Constraint::Length(2),
-        Constraint::Length(4),
-        Constraint::Length(4),
-        Constraint::Min(2),
+        Constraint::Length(5),
+        Constraint::Min(5),
     ])
     .areas(area);
 
@@ -122,46 +149,53 @@ fn draw(frame: &mut Frame, grid: Grid, waves: &[Waveform; 2], state: Snapshot, q
     let bar = played / grid.bar() as u64;
     let phase = (played % grid.bar() as u64) as usize;
     let beat = grid.beat(phase);
+    let position = if queue_full {
+        "Tap dropped. Try again.".to_owned()
+    } else {
+        let mut clock = format!("Bar {} Beat {}  ·  {BPM} BPM", bar + 1, beat + 1);
+        let title = "  ·  Breaking Hz";
+        if clock.chars().count() + title.chars().count() <= usize::from(area.width) {
+            clock.push_str(title);
+        }
+        clock
+    };
     frame.render_widget(
-        Paragraph::new(format!(
-            "Breaking Hz  ·  {BPM} BPM  ·  Bar {}  Beat {}",
-            bar + 1,
-            beat + 1
-        )),
+        Paragraph::new(vec![
+            Line::from(position),
+            Line::from("R Capture H Halve B Queue Q Quit"),
+        ]),
         header,
     );
 
-    let a_status = if state.bass {
-        "stopped".into()
-    } else if let Some(capture) = state.capture {
-        format!(
-            "beat {} captured · 1/{} beat roll",
-            capture + 1,
-            state.division
-        )
-    } else {
-        "playing".into()
+    let live_status = |channel: ChannelStatus| {
+        if !channel.fader_open {
+            "Silent"
+        } else {
+            "Audible"
+        }
     };
+    let a_status = live_status(channels[0]);
+    let roll_status = state.capture.map_or_else(String::new, |capture| {
+        format!("  Beat {} 1/{}", capture + 1, state.division)
+    });
     let b_status = if state.bass {
-        "playing".into()
+        live_status(channels[1]).to_owned()
     } else if state.queued {
-        let next_bar = bar + 2;
-        format!("queued · bar {next_bar}")
+        format!("Queued · Bar {}", bar + 2)
     } else {
-        "ready".into()
+        "Ready".into()
     };
 
     let roll = state
         .capture
-        .filter(|_| !state.bass)
         .map(|capture| grid.roll_slice(phase, capture, state.division));
-    let deck_a = Deck {
+    let deck_a = DeckView {
         color: Color::Cyan,
-        phase: (!state.bass).then(|| roll.as_ref().map_or(phase, |slice| slice.source_frame())),
+        phase: Some(roll.as_ref().map_or(phase, |slice| slice.source_frame())),
         loop_region: roll.map(|slice| slice.source),
         queued: false,
     };
-    let deck_b = Deck {
+    let deck_b = DeckView {
         color: Color::Magenta,
         phase: state.bass.then_some(phase),
         loop_region: None,
@@ -173,7 +207,10 @@ fn draw(frame: &mut Frame, grid: Grid, waves: &[Waveform; 2], state: Snapshot, q
         &waves[0],
         grid,
         deck_a,
-        format!(" A / Breakbeat · {a_status} "),
+        (
+            format!(" A Breakbeat · {a_status}{roll_status} "),
+            mixer_line(channels[0], "Z/X", "C/V", Color::Cyan),
+        ),
     );
     waveform(
         frame,
@@ -181,21 +218,46 @@ fn draw(frame: &mut Frame, grid: Grid, waves: &[Waveform; 2], state: Snapshot, q
         &waves[1],
         grid,
         deck_b,
-        format!(" B / Bassline · {b_status} "),
-    );
-
-    let status = if queue_full {
-        "Tap dropped. Try again."
-    } else {
-        "B  Next bar    Q  Quit"
-    };
-    frame.render_widget(
-        Paragraph::new(format!("R  Capture    H  Halve\n{status}")),
-        controls,
+        (
+            format!(" B Bassline · {b_status} "),
+            mixer_line(
+                ChannelStatus {
+                    level: if state.bass { channels[1].level } else { 0 },
+                    ..channels[1]
+                },
+                "U/I",
+                "O/P",
+                Color::Magenta,
+            ),
+        ),
     );
 }
 
-fn waveform(frame: &mut Frame, area: Rect, wave: &Waveform, grid: Grid, deck: Deck, title: String) {
+fn mixer_line(
+    channel: ChannelStatus,
+    volume_keys: &str,
+    eq_keys: &str,
+    color: Color,
+) -> Line<'static> {
+    let filled = usize::from(channel.level).div_ceil(20);
+    Line::from(vec![
+        Span::raw(format!(
+            "Vol {volume_keys} {:>3} Low {eq_keys} {:>3} ",
+            channel.fader, channel.bass_eq
+        )),
+        Span::styled("■".repeat(filled), Style::default().fg(color)),
+        Span::styled("·".repeat(5 - filled), Style::default().fg(Color::DarkGray)),
+    ])
+}
+
+fn waveform(
+    frame: &mut Frame,
+    area: Rect,
+    wave: &Waveform,
+    grid: Grid,
+    deck: DeckView,
+    (title, mixer): (String, Line<'static>),
+) {
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -209,6 +271,7 @@ fn waveform(frame: &mut Frame, area: Rect, wave: &Waveform, grid: Grid, deck: De
         Paragraph::new(vec![
             wave.line(inner.width, grid, deck),
             Line::from(beats.into_iter().collect::<String>()),
+            mixer,
         ]),
         inner,
     );
@@ -243,7 +306,16 @@ mod tests {
                     ..Snapshot::default()
                 };
                 terminal
-                    .draw(|frame| draw(frame, grid, &waves, snapshot, false))
+                    .draw(|frame| {
+                        draw(
+                            frame,
+                            grid,
+                            &waves,
+                            snapshot,
+                            [ChannelStatus::default(); 2],
+                            false,
+                        )
+                    })
                     .unwrap();
                 for x in 0..width {
                     let cell = &terminal.backend().buffer()[(x as u16 + 1, 3)];
@@ -281,31 +353,62 @@ mod tests {
         };
 
         terminal
-            .draw(|frame| draw(frame, grid, &waves, snapshot, false))
+            .draw(|frame| {
+                draw(
+                    frame,
+                    grid,
+                    &waves,
+                    snapshot,
+                    [ChannelStatus::default(); 2],
+                    false,
+                )
+            })
             .unwrap();
-        assert!(row(terminal.backend(), 2).contains("beat 4 captured · 1/4 beat roll"));
-        assert!(row(terminal.backend(), 6).contains("queued · bar 2"));
+        assert!(row(terminal.backend(), 2).contains("Beat 4 1/4"));
+        assert!(row(terminal.backend(), 7).contains("Queued · Bar 2"));
 
         terminal.backend_mut().resize(30, 8);
         terminal
-            .draw(|frame| draw(frame, grid, &waves, snapshot, false))
+            .draw(|frame| {
+                draw(
+                    frame,
+                    grid,
+                    &waves,
+                    snapshot,
+                    [ChannelStatus::default(); 2],
+                    false,
+                )
+            })
             .unwrap();
         assert!(row(terminal.backend(), 0).contains("Resize"));
 
-        terminal.backend_mut().resize(64, 12);
-        snapshot.frame = grid.bar() as u64;
+        terminal.backend_mut().resize(36, 12);
+        snapshot.frame = 1_000 * grid.bar() as u64;
+        let channels = [
+            ChannelStatus {
+                fader: 100,
+                fader_open: true,
+                ..ChannelStatus::default()
+            },
+            ChannelStatus::default(),
+        ];
         terminal
-            .draw(|frame| draw(frame, grid, &waves, snapshot, false))
+            .draw(|frame| draw(frame, grid, &waves, snapshot, channels, false))
             .unwrap();
-        assert!(row(terminal.backend(), 2).contains("beat 4 captured · 1/4 beat roll"));
-        assert!(row(terminal.backend(), 6).contains("queued · bar 2"));
+        assert!(row(terminal.backend(), 2).contains("Beat 4 1/4"));
+        assert!(row(terminal.backend(), 7).contains("Queued · Bar 1001"));
 
         snapshot.frame += 1;
         snapshot.queued = false;
         snapshot.bass = true;
         terminal
-            .draw(|frame| draw(frame, grid, &waves, snapshot, false))
+            .draw(|frame| draw(frame, grid, &waves, snapshot, channels, false))
             .unwrap();
-        assert!(row(terminal.backend(), 6).contains("B / Bassline · playing"));
+        assert!(row(terminal.backend(), 7).contains("B Bassline · Silent"));
+        assert!(row(terminal.backend(), 2).contains("Beat 4 1/4"));
+        assert!(row(terminal.backend(), 0).contains("Bar 1001 Beat 1"));
+        assert!(row(terminal.backend(), 1).contains("B Queue Q Quit"));
+        assert!(row(terminal.backend(), 5).contains("Vol Z/X 100 Low C/V   0"));
+        assert!(row(terminal.backend(), 10).contains("Vol U/I   0 Low O/P   0"));
     }
 }

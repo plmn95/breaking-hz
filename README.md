@@ -21,19 +21,41 @@ With a default audio output device available, open a terminal at least
 cargo run --locked
 ```
 
-## Play the transition
+## Controls
 
-1. Listen to deck A and watch the beat counter. Tap **R** during beat 4 to
-   capture the snare beat. The captured beat is highlighted on deck A.
-2. Tap **H** twice to shorten the roll from a whole beat to half a beat and
-   then a quarter beat. You can take more than one bar to make the two taps.
-3. Tap **B** to queue the bassline. Deck B marks its entrance at beat 1 and
-   shows the target bar. At that downbeat, the roll ends and deck B plays from
-   frame zero of its loop. Relaunch the app to play the transition again.
-4. Tap **Q**, **Esc**, or **Ctrl+C** to fade out and return to the shell.
+| Key | Action |
+| --- | --- |
+| R | Capture the displayed beat on deck A |
+| H | Halve A’s roll, from one beat to half a beat to a quarter beat |
+| B | Queue deck B for the next downbeat, starting at source frame zero |
+| Z / X | Lower / raise A’s volume |
+| C / V | Cut / restore A’s bass |
+| U / I | Lower / raise B’s volume |
+| O / P | Cut / restore B’s bass |
+| Q / Esc / Ctrl+C | Fade out and return to the shell |
+
+Mixer keys move in ten-point steps. Volume runs from 0 (silence) to 100
+(nominal). Low EQ runs from 0 (maximum bass cut) to 100 (neutral). Each
+deck’s meter shows its post-EQ, post-fader peak. Both running decks keep
+their position with their faders down. Deck B’s launch leaves A and its
+roll playing.
+
+## Rehearse an eight-bar blend
+
+1. On A’s beat 4, tap **R** to capture the snare. Tap **H** twice to reach
+   a quarter-beat roll. Cut B’s bass with **O**, then tap **B** before the
+   downbeat where you want the blend to begin.
+2. Count the launch as bar 1 of the blend. B moves from queued to silent
+   with its cursor running. Across bars 1–2, tap **I** to bring it up
+   against A’s roll.
+3. Across bars 3–6, tap **C** and **P** to trade the low end from A to B.
+   Listen for the bass coming forward as the roll thins out.
+4. Across bars 7–8, tap **Z** until A reaches zero. Its roll cursor keeps
+   moving while B carries the mix. Tap **Q** to finish or relaunch to
+   rehearse from the beginning.
 
 The output device's rendered frame count drives the playhead. The audio
-callback reads taps at the start of each buffer and can switch decks at any
+callback reads taps at the start of each buffer and can start deck B at any
 frame in that buffer. A tap received by the callback exactly on a downbeat
 targets the following bar.
 
@@ -43,9 +65,10 @@ targets the following bar.
 cargo test --locked
 ```
 
-The offline suite renders the demo transition at multiple sample rates and
-buffer sizes, checks the exact bass entrance within a buffer, and checks roll
-restarts, loop boundaries and the quit fade. The Linux and macOS pull-request
+The offline suite compares both demo sources against eight bars of mixed
+samples at multiple sample rates and buffer sizes. It checks the exact bass
+entrance, fader endpoints, frequency-selective EQ, channel meters, roll
+restarts, loop boundaries, and the quit fade. The Linux and macOS pull-request
 jobs build the app and run the suite without an audio device.
 
 For a live check, repeat the transition in Ghostty on macOS and Linux and in
@@ -54,6 +77,7 @@ that the roll keeps playing, the waveform view returns, the bass enters on
 the queued downbeat, the cuts are clean, and quitting returns to a usable
 shell.
 
-On macOS, the controls, quarter-beat roll through a terminal resize, queued
-bass entrance, and shell restoration were verified in Rex and Ghostty. Linux
-Ghostty playback and listening checks on speakers or headphones are pending.
+On macOS, an eight-bar Rex rehearsal verified the overlap, bass swap, fade
+to B alone and roll display at 36 × 12. Ghostty also verified mixer input.
+Both restored the terminal settings on quit. Live Linux Ghostty playback
+and a listening check on headphones or speakers are pending.

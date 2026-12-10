@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use breaking_hz::demo;
-use breaking_hz::engine::{Command, Engine, Grid, Snapshot};
+use breaking_hz::engine::{ChannelStatus, Command, Engine, Grid, Snapshot};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, I24, SampleFormat, SizedSample};
 use rtrb::{Consumer, RingBuffer};
@@ -20,6 +20,7 @@ const COMMAND_CAPACITY: usize = 32;
 #[derive(Default)]
 struct AudioState {
     snapshot: AtomicU64,
+    channels: AtomicU64,
     failed: AtomicBool,
     stop: AtomicBool,
     drain_micros: AtomicU64,
@@ -42,7 +43,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let waves = [ui::Waveform::new(&a), ui::Waveform::new(&b)];
     let engine = Engine::new(grid, a, b);
     let (commands, receive) = RingBuffer::new(COMMAND_CAPACITY);
-    let state = Arc::new(AudioState::default());
+    let state = Arc::new(AudioState {
+        snapshot: AtomicU64::new(engine.snapshot().encode()),
+        channels: AtomicU64::new(ChannelStatus::encode_pair(engine.channel_status())),
+        ..AudioState::default()
+    });
 
     macro_rules! output {
         ($sample:ty) => {
@@ -138,6 +143,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     .store(drain.as_micros().min(2_000_000) as u64, Relaxed);
                 drained = true;
             }
+            state
+                .channels
+                .store(ChannelStatus::encode_pair(engine.channel_status()), Relaxed);
             state.snapshot.store(snapshot.encode(), Release);
         },
         move |error| {
