@@ -1,5 +1,7 @@
 //! Frame-based transport shared by the device callback and offline tests.
 
+use crate::local::{Stereo, TrackPosition, Transport};
+
 pub const BPM: u32 = 120;
 pub const BEATS: usize = 4;
 
@@ -73,6 +75,10 @@ pub enum Command {
     Queue,
     Fader(Deck, Step),
     BassEq(Deck, Step),
+    Play(Deck),
+    Cue(Deck),
+    Arm(Deck),
+    SetGrid(Deck, u32, usize),
     Stop,
 }
 
@@ -132,7 +138,7 @@ struct Channel {
     bass_eq: u8,
     gain: f32,
     bass: f32,
-    low: f32,
+    low: Stereo,
     peak: f32,
 }
 
@@ -143,12 +149,12 @@ impl Channel {
             bass_eq: 100,
             gain: f32::from(fader) * 0.01,
             bass: 1.0,
-            low: 0.0,
+            low: [0.0; 2],
             peak: 0.0,
         }
     }
 
-    fn process(&mut self, input: f32, mixer: Mixer) -> f32 {
+    fn process(&mut self, input: Stereo, mixer: Mixer) -> Stereo {
         // A bounded linear ramp reaches both endpoints exactly, including mute.
         let ramp = |value: f32, target: u8| {
             let target = f32::from(target) * 0.01;
@@ -158,9 +164,18 @@ impl Channel {
         self.bass = ramp(self.bass, self.bass_eq);
 
         // Subtract a variable amount of the low-pass signal for a low shelf.
-        self.low += (input - self.low) * mixer.low_pass;
-        let output = (input - (1.0 - self.bass) * self.low) * self.gain;
-        let peak = output.abs().max(self.peak * mixer.meter_decay);
+        let output = std::array::from_fn(|index| {
+            let low = &mut self.low[index];
+            *low += (input[index] - *low) * mixer.low_pass;
+            if input[index] == 0.0 && low.abs() < f32::EPSILON {
+                *low = 0.0;
+            }
+            (input[index] - (1.0 - self.bass) * *low) * self.gain
+        });
+        let peak = output[0]
+            .abs()
+            .max(output[1].abs())
+            .max(self.peak * mixer.meter_decay);
         // Half a percentage point is the lowest peak the meter can display.
         self.peak = if peak < 0.005 { 0.0 } else { peak };
         output
@@ -228,6 +243,7 @@ impl Snapshot {
 
 pub struct Engine {
     grid: Grid,
+    local: Option<Transport>,
     a: Vec<f32>,
     b: Vec<f32>,
     state: Snapshot,
@@ -244,8 +260,18 @@ impl Engine {
     pub fn new(grid: Grid, a: Vec<f32>, b: Vec<f32>) -> Self {
         assert_eq!(a.len(), grid.bar());
         assert_eq!(b.len(), grid.bar());
+        Self::with_sources(grid, a, b, None)
+    }
+
+    pub fn local(grid: Grid) -> Self {
+        Self::with_sources(grid, Vec::new(), Vec::new(), Some(Transport::default()))
+    }
+
+    fn with_sources(grid: Grid, a: Vec<f32>, b: Vec<f32>, local: Option<Transport>) -> Self {
+        let a_fader = if local.is_some() { 0 } else { 100 };
         Self {
             grid,
+            local,
             a,
             b,
             state: Snapshot {
@@ -253,7 +279,7 @@ impl Engine {
                 ..Snapshot::default()
             },
             launch: None,
-            channels: [Channel::new(100), Channel::new(0)],
+            channels: [Channel::new(a_fader), Channel::new(0)],
             mixer: Mixer {
                 step: 1.0 / (0.020 * grid.sample_rate as f32),
                 low_pass: 1.0 - (-std::f32::consts::TAU * 220.0 / grid.sample_rate as f32).exp(),
@@ -266,12 +292,46 @@ impl Engine {
         }
     }
 
+    pub fn is_demo(&self) -> bool {
+        self.local.is_none()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.state
     }
 
     pub fn channel_status(&self) -> [ChannelStatus; 2] {
         std::array::from_fn(|index| self.channels[index].status())
+    }
+
+    pub fn track_positions(&self) -> [TrackPosition; 2] {
+        self.local
+            .as_ref()
+            .map_or_else(Default::default, Transport::positions)
+    }
+
+    /// Swaps the new and old buffers so the caller can reclaim them off the audio thread.
+    pub fn load(&mut self, deck: Deck, samples: &mut Vec<Stereo>) -> bool {
+        let Some(local) = &mut self.local else {
+            return false;
+        };
+        let index = deck as usize;
+        let channel = &mut self.channels[index];
+        if self.stop_left.is_some()
+            || samples.is_empty()
+            || (local.positions()[index].playing && (channel.gain > 0.0 || channel.fader > 0))
+            || (channel.gain > 0.0
+                && (channel.bass < 1.0 || channel.bass_eq < 100)
+                && channel
+                    .low
+                    .iter()
+                    .any(|sample| sample.abs() >= f32::EPSILON))
+        {
+            return false;
+        }
+        let fader = local.replace(deck, samples);
+        *channel = Channel::new(fader);
+        true
     }
 
     pub fn command(&mut self, command: Command) {
@@ -282,6 +342,21 @@ impl Engine {
             return;
         }
         if self.stop_left.is_some() {
+            return;
+        }
+
+        if let Some(local) = &mut self.local {
+            match command {
+                Command::Play(deck) => local.play(deck),
+                Command::Cue(deck) => local.cue(deck),
+                Command::Arm(deck) => local.arm(deck, self.grid.sample_rate),
+                Command::SetGrid(deck, bpm, downbeat) => local.grid(deck, bpm, downbeat),
+                Command::Fader(deck, step) => step.apply(&mut self.channels[deck as usize].fader),
+                Command::BassEq(deck, step) => {
+                    step.apply(&mut self.channels[deck as usize].bass_eq)
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -314,16 +389,45 @@ impl Engine {
     }
 
     pub fn render(&mut self, frames: usize, mut write: impl FnMut(f32)) {
+        self.render_stereo(frames, |[left, right]| write((left + right) * 0.5));
+    }
+
+    pub fn render_stereo(&mut self, frames: usize, mut write: impl FnMut(Stereo)) {
         for _ in 0..frames {
             write(self.next_sample());
         }
     }
 
-    fn next_sample(&mut self) -> f32 {
+    fn next_sample(&mut self) -> Stereo {
         if self.state.stopped {
-            return 0.0;
+            return [0.0; 2];
         }
 
+        let [a, b] = if let Some(local) = &mut self.local {
+            local.next()
+        } else {
+            self.demo_inputs()
+        };
+        let a = self.channels[0].process(a, self.mixer);
+        let b = self.channels[1].process(b, self.mixer);
+        let mut sample = std::array::from_fn(|index| MIX_GAIN * (a[index] + b[index]));
+        if let Some(left) = &mut self.stop_left {
+            *left -= 1;
+            let gain = *left as f32 / self.grid.fade as f32;
+            sample = sample.map(|value| value * gain);
+            self.state.stopped = *left == 0;
+            if self.state.stopped {
+                for channel in &mut self.channels {
+                    channel.peak = 0.0;
+                }
+            }
+        }
+
+        self.state.frame += 1;
+        sample
+    }
+
+    fn demo_inputs(&mut self) -> [Stereo; 2] {
         let frame = self.state.frame;
         let phase = (frame % self.grid.bar() as u64) as usize;
         if self.launch == Some(frame) {
@@ -346,20 +450,6 @@ impl Engine {
         }
         self.last_a = a;
         let b = if self.state.bass { self.b[phase] } else { 0.0 };
-        let mut sample = MIX_GAIN
-            * (self.channels[0].process(a, self.mixer) + self.channels[1].process(b, self.mixer));
-        if let Some(left) = &mut self.stop_left {
-            *left -= 1;
-            sample *= *left as f32 / self.grid.fade as f32;
-            self.state.stopped = *left == 0;
-            if self.state.stopped {
-                for channel in &mut self.channels {
-                    channel.peak = 0.0;
-                }
-            }
-        }
-
-        self.state.frame += 1;
-        sample
+        [[a; 2], [b; 2]]
     }
 }

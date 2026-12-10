@@ -59,6 +59,55 @@ callback reads taps at the start of each buffer and can start deck B at any
 frame in that buffer. A tap received by the callback exactly on a downbeat
 targets the following bar.
 
+## Play local WAVs
+
+```sh
+cargo run --locked -- "/path/to/music folder"
+```
+
+The browser lists WAVs in that folder by filename. It accepts stereo 16-bit
+PCM, including 44.1 kHz files, and converts both channels to the output
+device's sample rate. Each track keeps its recorded tempo and pitch.
+Tracks play to the end and then stop.
+
+| Key | Action |
+| --- | --- |
+| Tab | Open or close the browser |
+| / | Edit the filename search with the browser open |
+| Enter / Esc | Return from search to results |
+| ↑ / ↓ | Select a result |
+| 1 / 2 | Load the selection into A / B from results |
+| A / J | Play A / B |
+| S / K | Stop and return A / B to its cue |
+| D / L | Arm A / B to start at its cue on the other deck's next four-beat bar |
+| G / H | Edit the BPM and cue for A / B |
+| Z/X, C/V | Adjust A's volume and low EQ |
+| U/I, O/P | Adjust B's volume and low EQ |
+| Q / Esc / Ctrl+C | Quit from playback or results |
+
+While editing search, letters, digits and spaces are entered as text.
+For a grid, enter BPM followed by the first downbeat's offset in seconds,
+for example `120 0.35`. Press Enter to save or Esc to leave the editor. The
+first downbeat doubles as the cue and defaults to frame zero. Loading leaves
+the track paused at frame zero. To start from an offset manually, cue before
+pressing Play. Set a grid on the outgoing deck before arming the incoming
+one. The upcoming bar must fall within the outgoing track.
+
+The first successful load sets that deck's fader to 100. Later loads start
+at zero. A playing deck can be replaced once its fader has fully faded to
+zero. An unreadable or unsupported WAV leaves its assigned deck untouched.
+
+### Rehearse a three-track handoff
+
+1. Load a WAV into A with **1** and another into B with **2**. Set their
+   grids with **G** and **H**. Start A, arm B with **L**, and bring B up
+   with **I** once it starts on A's bar.
+2. While both play, search for the third WAV. Fade A down with **Z** until
+   it reaches zero, then load the selected WAV onto A with **1**.
+3. Set C's grid and cue on A with **G**, arm A with **D**, and bring A up
+   with **X**. C starts on B's next bar. Use short overlaps when the
+   tracks have different tempos.
+
 ## Verify
 
 ```sh
@@ -68,7 +117,9 @@ cargo test --locked
 The offline suite compares both demo sources against eight bars of mixed
 samples at multiple sample rates and buffer sizes. It checks the exact bass
 entrance, fader endpoints, frequency-selective EQ, channel meters, roll
-restarts, loop boundaries, and the quit fade. The Linux and macOS pull-request
+restarts, loop boundaries, and the quit fade. Generated local WAV fixtures
+also check stereo resampling and duration, sample-accurate bar launches,
+replacement protection, and outgoing audio through a three-track handoff. The Linux and macOS pull-request
 jobs build the app and run the suite without an audio device.
 
 For a live check, repeat the transition in Ghostty on macOS and Linux and in
