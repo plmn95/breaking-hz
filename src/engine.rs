@@ -7,6 +7,7 @@ pub const BEATS: usize = 4;
 pub struct Grid {
     bar: usize,
     fade: usize,
+    sample_rate: u32,
 }
 
 impl Grid {
@@ -15,6 +16,7 @@ impl Grid {
         Self {
             bar: sample_rate as usize * 2,
             fade: sample_rate as usize / 333,
+            sample_rate,
         }
     }
 
@@ -69,8 +71,114 @@ pub enum Command {
     Capture { displayed_frame: u64 },
     Halve,
     Queue,
+    Fader(Deck, Step),
+    BassEq(Deck, Step),
     Stop,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Deck {
+    A,
+    B,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Down,
+    Up,
+}
+
+impl Step {
+    fn apply(self, value: &mut u8) {
+        *value = match self {
+            Self::Down => value.saturating_sub(10),
+            Self::Up => (*value + 10).min(100),
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelStatus {
+    pub fader: u8,
+    pub bass_eq: u8,
+    pub level: u8,
+}
+
+impl ChannelStatus {
+    pub fn encode_pair(channels: [Self; 2]) -> u64 {
+        let encode = |channel: Self| {
+            u64::from(channel.fader)
+                | (u64::from(channel.bass_eq) << 8)
+                | (u64::from(channel.level) << 16)
+        };
+        encode(channels[0]) | (encode(channels[1]) << 24)
+    }
+
+    pub fn decode_pair(word: u64) -> [Self; 2] {
+        let decode = |word: u64| Self {
+            fader: word as u8,
+            bass_eq: (word >> 8) as u8,
+            level: (word >> 16) as u8,
+        };
+        [decode(word), decode(word >> 24)]
+    }
+}
+
+struct Channel {
+    fader: u8,
+    bass_eq: u8,
+    gain: f32,
+    bass: f32,
+    low: f32,
+    peak: f32,
+}
+
+impl Channel {
+    fn new(fader: u8) -> Self {
+        Self {
+            fader,
+            bass_eq: 100,
+            gain: f32::from(fader) * 0.01,
+            bass: 1.0,
+            low: 0.0,
+            peak: 0.0,
+        }
+    }
+
+    fn process(&mut self, input: f32, mixer: Mixer) -> f32 {
+        // A bounded linear ramp reaches both endpoints exactly, including mute.
+        let ramp = |value: f32, target: u8| {
+            let target = f32::from(target) * 0.01;
+            value + (target - value).clamp(-mixer.step, mixer.step)
+        };
+        self.gain = ramp(self.gain, self.fader);
+        self.bass = ramp(self.bass, self.bass_eq);
+
+        // Subtract a variable amount of the low-pass signal for a low shelf.
+        self.low += (input - self.low) * mixer.low_pass;
+        let output = (input - (1.0 - self.bass) * self.low) * self.gain;
+        self.peak = output.abs().max(self.peak * mixer.meter_decay);
+        output
+    }
+
+    fn status(&self) -> ChannelStatus {
+        ChannelStatus {
+            fader: self.fader,
+            bass_eq: self.bass_eq,
+            level: (self.peak.clamp(0.0, 1.0) * 100.0).round() as u8,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mixer {
+    step: f32,
+    low_pass: f32,
+    meter_decay: f32,
+}
+
+// Leave headroom for two channels at nominal gain.
+const MIX_GAIN: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -118,7 +226,9 @@ pub struct Engine {
     b: Vec<f32>,
     state: Snapshot,
     launch: Option<u64>,
-    last_sample: f32,
+    channels: [Channel; 2],
+    mixer: Mixer,
+    last_a: f32,
     blend_from: f32,
     blend_left: usize,
     stop_left: Option<usize>,
@@ -137,7 +247,13 @@ impl Engine {
                 ..Snapshot::default()
             },
             launch: None,
-            last_sample: 0.0,
+            channels: [Channel::new(100), Channel::new(0)],
+            mixer: Mixer {
+                step: 1.0 / (0.020 * grid.sample_rate as f32),
+                low_pass: 1.0 - (-std::f32::consts::TAU * 220.0 / grid.sample_rate as f32).exp(),
+                meter_decay: (-1.0 / (0.120 * grid.sample_rate as f32)).exp(),
+            },
+            last_a: 0.0,
             blend_from: 0.0,
             blend_left: 0,
             stop_left: None,
@@ -148,6 +264,10 @@ impl Engine {
         self.state
     }
 
+    pub fn channel_status(&self) -> [ChannelStatus; 2] {
+        std::array::from_fn(|index| self.channels[index].status())
+    }
+
     pub fn command(&mut self, command: Command) {
         if command == Command::Stop {
             if self.stop_left.is_none() {
@@ -155,12 +275,14 @@ impl Engine {
             }
             return;
         }
-        if self.state.bass || self.stop_left.is_some() {
+        if self.stop_left.is_some() {
             return;
         }
 
         let bar = self.grid.bar() as u64;
         match command {
+            Command::Fader(deck, step) => step.apply(&mut self.channels[deck as usize].fader),
+            Command::BassEq(deck, step) => step.apply(&mut self.channels[deck as usize].bass_eq),
             Command::Capture { displayed_frame } => {
                 let phase = (displayed_frame % bar) as usize;
                 self.state.capture = Some(self.grid.beat(phase));
@@ -171,7 +293,7 @@ impl Engine {
                 self.state.division *= 2;
                 self.start_blend();
             }
-            Command::Queue if self.launch.is_none() => {
+            Command::Queue if !self.state.bass && self.launch.is_none() => {
                 // A command observed exactly on a downbeat targets the following bar.
                 self.launch = Some((self.state.frame / bar + 1) * bar);
                 self.state.queued = true;
@@ -181,7 +303,7 @@ impl Engine {
     }
 
     fn start_blend(&mut self) {
-        self.blend_from = self.last_sample;
+        self.blend_from = self.last_a;
         self.blend_left = self.grid.fade;
     }
 
@@ -201,12 +323,10 @@ impl Engine {
         if self.launch == Some(frame) {
             self.state.bass = true;
             self.state.queued = false;
-            self.blend_left = 0;
+            self.launch = None;
         }
 
-        let mut sample = if self.state.bass {
-            self.b[phase]
-        } else if let Some(capture) = self.state.capture {
+        let mut a = if let Some(capture) = self.state.capture {
             let roll = self.grid.roll_slice(phase, capture, self.state.division);
             self.a[roll.source_frame()] * self.grid.edge_gain(roll.offset, roll.length)
         } else {
@@ -215,22 +335,25 @@ impl Engine {
 
         if self.blend_left != 0 {
             let weight = self.blend_left as f32 / self.grid.fade as f32;
-            sample += (self.blend_from - sample) * weight;
+            a += (self.blend_from - a) * weight;
             self.blend_left -= 1;
         }
-        if self.state.queued {
-            // Also covers a control tap immediately before the bar during a blend.
-            let remaining = self.grid.bar() - 1 - phase;
-            sample *= remaining.min(self.grid.fade) as f32 / self.grid.fade as f32;
-        }
+        self.last_a = a;
+        let b = if self.state.bass { self.b[phase] } else { 0.0 };
+        let mut sample = MIX_GAIN
+            * (self.channels[0].process(a, self.mixer) + self.channels[1].process(b, self.mixer));
         if let Some(left) = &mut self.stop_left {
             *left -= 1;
             sample *= *left as f32 / self.grid.fade as f32;
             self.state.stopped = *left == 0;
+            if self.state.stopped {
+                for channel in &mut self.channels {
+                    channel.peak = 0.0;
+                }
+            }
         }
 
         self.state.frame += 1;
-        self.last_sample = sample;
         sample
     }
 }
