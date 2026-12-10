@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
@@ -32,23 +33,24 @@ impl Waveform {
     fn line(&self, width: u16, grid: Grid, deck: Deck) -> Line<'static> {
         let width = width as usize;
         let glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+        let to_column = |frame: usize| frame * width / grid.bar();
+        let playhead = deck.phase.map(to_column);
+        let highlighted = deck
+            .loop_region
+            .map(|region| to_column(region.start)..=to_column(region.end - 1));
         let spans = (0..width).map(|column| {
             let start = column * WAVE_COLUMNS / width;
             let end = ((column + 1) * WAVE_COLUMNS / width).max(start + 1);
             let peak = self.0[start..end].iter().copied().fold(0.0, f32::max);
             let glyph = glyphs[(peak.clamp(0.0, 1.0) * 7.0).ceil() as usize];
-            let column_frame = column * grid.bar() / width;
-            let beat = grid.beat(column_frame);
-            let highlighted = deck.capture == Some(beat);
-            let playhead = deck
-                .phase
-                .is_some_and(|phase| column == phase * width / grid.bar());
-
             let mut style = Style::default().fg(deck.color);
-            if highlighted {
+            if highlighted
+                .as_ref()
+                .is_some_and(|region| region.contains(&column))
+            {
                 style = style.bg(Color::DarkGray).fg(Color::Yellow);
             }
-            if playhead || (deck.queued && column == 0) {
+            if playhead == Some(column) || (deck.queued && column == 0) {
                 style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
             }
             Span::styled(glyph, style)
@@ -57,11 +59,10 @@ impl Waveform {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Deck {
     color: Color,
     phase: Option<usize>,
-    capture: Option<usize>,
+    loop_region: Option<Range<usize>>,
     queued: bool,
 }
 
@@ -150,16 +151,20 @@ fn draw(frame: &mut Frame, grid: Grid, waves: &[Waveform; 2], state: Snapshot, q
         "ready".into()
     };
 
+    let roll = state
+        .capture
+        .filter(|_| !state.bass)
+        .map(|capture| grid.roll_slice(phase, capture, state.division));
     let deck_a = Deck {
         color: Color::Cyan,
-        phase: (!state.bass).then_some(phase),
-        capture: state.capture,
+        phase: (!state.bass).then(|| roll.as_ref().map_or(phase, |slice| slice.source_frame())),
+        loop_region: roll.map(|slice| slice.source),
         queued: false,
     };
     let deck_b = Deck {
         color: Color::Magenta,
         phase: state.bass.then_some(phase),
-        capture: None,
+        loop_region: None,
         queued: state.queued,
     };
     waveform(

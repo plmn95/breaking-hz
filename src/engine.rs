@@ -30,8 +30,37 @@ impl Grid {
         phase * BEATS / self.bar
     }
 
+    pub fn roll_slice(self, phase: usize, capture: usize, division: usize) -> RollSlice {
+        let beat = self.beat(phase);
+        let start = self.beat_start(beat);
+        let beat_length = self.beat_start(beat + 1) - start;
+        let beat_offset = phase - start;
+        let slice = beat_offset * division / beat_length;
+        let slice_start = (beat_length * slice).div_ceil(division);
+        let slice_end = (beat_length * (slice + 1)).div_ceil(division);
+        let length = slice_end - slice_start;
+        let source = self.beat_start(capture);
+        RollSlice {
+            source: source..(source + length).min(self.beat_start(capture + 1)),
+            offset: beat_offset - slice_start,
+            length,
+        }
+    }
+
     pub fn edge_gain(self, position: usize, length: usize) -> f32 {
         position.min(length - 1 - position).min(self.fade) as f32 / self.fade as f32
+    }
+}
+
+pub struct RollSlice {
+    pub source: std::ops::Range<usize>,
+    offset: usize,
+    length: usize,
+}
+
+impl RollSlice {
+    pub fn source_frame(&self) -> usize {
+        (self.source.start + self.offset).min(self.source.end - 1)
     }
 }
 
@@ -178,18 +207,8 @@ impl Engine {
         let mut sample = if self.state.bass {
             self.b[phase]
         } else if let Some(capture) = self.state.capture {
-            let beat = self.grid.beat(phase);
-            let start = self.grid.beat_start(beat);
-            let length = self.grid.beat_start(beat + 1) - start;
-            let source = self.grid.beat_start(capture);
-            let source_length = self.grid.beat_start(capture + 1) - source;
-            let position = (phase - start) * self.state.division;
-            let slice = position / length;
-            let slice_start = (length * slice).div_ceil(self.state.division);
-            let slice_end = (length * (slice + 1)).div_ceil(self.state.division);
-            let offset = phase - start - slice_start;
-            let edge = self.grid.edge_gain(offset, slice_end - slice_start);
-            self.a[source + offset.min(source_length - 1)] * edge
+            let roll = self.grid.roll_slice(phase, capture, self.state.division);
+            self.a[roll.source_frame()] * self.grid.edge_gain(roll.offset, roll.length)
         } else {
             self.a[phase]
         };
