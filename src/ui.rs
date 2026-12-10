@@ -152,11 +152,12 @@ B Vol U/I Low O/P",
     let position = if queue_full {
         "Tap dropped. Try again.".to_owned()
     } else {
-        format!(
-            "Bar {} Beat {}  ·  {BPM} BPM  ·  Breaking Hz",
-            bar + 1,
-            beat + 1
-        )
+        let mut clock = format!("Bar {} Beat {}  ·  {BPM} BPM", bar + 1, beat + 1);
+        let title = "  ·  Breaking Hz";
+        if clock.chars().count() + title.chars().count() <= usize::from(area.width) {
+            clock.push_str(title);
+        }
+        clock
     };
     frame.render_widget(
         Paragraph::new(vec![
