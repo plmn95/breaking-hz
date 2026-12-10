@@ -451,22 +451,28 @@ impl Library {
             header,
         );
 
-        let mut lines = vec!["Action             A     B".to_owned()];
+        let mut lines = [
+            "Load a track",
+            "Esc closes this help screen.",
+            "Tab opens the track list.",
+            "↑↓ highlights a track.",
+            "1 loads Deck A. 2 loads Deck B.",
+            "/ searches. Enter shows matches.",
+            "",
+            "Mixer keys        Deck A Deck B",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         lines.extend(
             BINDINGS
                 .iter()
-                .map(|(_, action, [a, b])| format!("{action:<19}{a}     {b}")),
+                .map(|(_, action, [a, b])| format!("{action:<20}{a}      {b}")),
         );
         let a_arm = BINDINGS[6].2[0];
         let b_arm = BINDINGS[6].2[1];
         let a_grid = BINDINGS[7].2[0];
         let b_grid = BINDINGS[7].2[1];
         lines.extend([
-            String::new(),
-            "Load B".into(),
-            "Tab opens WAVs. / searches.".into(),
-            "Enter lists results. ↑↓ picks.".into(),
-            "Press 2 for B or 1 for A.".into(),
             String::new(),
             "Launch on the next bar".into(),
             "Play the outgoing deck with a grid.".into(),
@@ -540,8 +546,8 @@ impl Library {
                 notice.clone(),
             ],
             Focus::Results => [
-                "Tab/Esc Back / Find ↑↓ 1 A 2 B".into(),
-                "? Help · Ctrl+C Quit".into(),
+                "↑↓ Pick track  1 Load A  2 Load B".into(),
+                "/ Search  Esc Back  ? Help".into(),
                 if notice.is_empty() {
                     format!("Find > {}", self.query)
                 } else {
@@ -549,7 +555,7 @@ impl Library {
                 },
             ],
             Focus::Playback => [
-                "Tab WAVs / Find ? Help Ctrl+C Quit".into(),
+                "Tab Tracks / Find ? Help ^C Quit".into(),
                 format!("A  {}", transport_keys(0)),
                 format!("B  {}", transport_keys(1)),
             ],
@@ -780,6 +786,7 @@ mod tests {
         library.focus = Focus::Results;
         let cursor = downbeat + 4_000;
         let playing = display(&mut library, 36, 12, cursor, true);
+        assert!(row(&playing, 0).contains("1 Load A  2 Load B"));
         assert!(row(&playing, 11).starts_with("> Bass.wav"));
         assert_eq!(playing[(9, 4)].symbol(), "█");
         assert_eq!(row(&playing, 4), row(&playing, 8));
@@ -1008,7 +1015,9 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(show(&mut library, &mut compact, &engine).contains("Volume down        Q     U"));
+        let help = show(&mut library, &mut compact, &engine);
+        assert!(help.contains("1 loads Deck A. 2 loads Deck B."));
+        assert!(help.contains("Volume down         Q      U"));
         for code in [
             KeyCode::Char('w'),
             KeyCode::Char('k'),
