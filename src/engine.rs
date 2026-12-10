@@ -317,9 +317,11 @@ impl Engine {
         };
         let index = deck as usize;
         let channel = &mut self.channels[index];
+        let position = local.positions()[index];
         if self.stop_left.is_some()
             || samples.is_empty()
-            || (local.positions()[index].playing && (channel.gain > 0.0 || channel.fader > 0))
+            || position.armed
+            || (position.playing && (channel.gain > 0.0 || channel.fader > 0))
             || (channel.gain > 0.0
                 && (channel.bass < 1.0 || channel.bass_eq < 100)
                 && channel
@@ -334,6 +336,22 @@ impl Engine {
         true
     }
 
+    /// Returns false if cueing would interrupt an on-air or unmuted armed deck.
+    pub fn cue(&mut self, deck: Deck) -> bool {
+        if let Some(local) = &mut self.local
+            && self.stop_left.is_none()
+        {
+            let index = deck as usize;
+            let position = local.positions()[index];
+            let channel = &self.channels[index];
+            if (position.playing || position.armed) && (channel.gain > 0.0 || channel.fader > 0) {
+                return false;
+            }
+            local.cue(deck);
+        }
+        true
+    }
+
     pub fn command(&mut self, command: Command) {
         if command == Command::Stop {
             if self.stop_left.is_none() {
@@ -345,10 +363,14 @@ impl Engine {
             return;
         }
 
+        if let Command::Cue(deck) = command {
+            self.cue(deck);
+            return;
+        }
+
         if let Some(local) = &mut self.local {
             match command {
                 Command::Play(deck) => local.play(deck),
-                Command::Cue(deck) => local.cue(deck),
                 Command::Arm(deck) => local.arm(deck, self.grid.sample_rate),
                 Command::SetGrid(deck, bpm, downbeat) => local.grid(deck, bpm, downbeat),
                 Command::Fader(deck, step) => step.apply(&mut self.channels[deck as usize].fader),
