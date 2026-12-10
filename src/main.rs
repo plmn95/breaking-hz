@@ -73,15 +73,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let result = ui::run(&mut terminal, grid, &waves, &state, commands);
 
     state.stop.store(true, Relaxed);
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = Instant::now() + Duration::from_secs(2);
     while !state.failed.load(Relaxed)
         && !Snapshot::decode(state.snapshot.load(Acquire)).stopped
         && Instant::now() < deadline
     {
         thread::sleep(Duration::from_millis(2));
     }
-    let drain = Duration::from_micros(state.drain_micros.load(Relaxed));
-    thread::sleep(drain.min(deadline.saturating_duration_since(Instant::now())));
+    if Snapshot::decode(state.snapshot.load(Acquire)).stopped && !state.failed.load(Relaxed) {
+        let drain = Duration::from_micros(state.drain_micros.load(Relaxed));
+        thread::sleep(drain);
+    }
     drop(stream);
     drop(restore);
     result
@@ -133,7 +135,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 let drain = latency.saturating_add(Duration::from_micros(buffer_micros));
                 state
                     .drain_micros
-                    .store(drain.as_micros().min(250_000) as u64, Relaxed);
+                    .store(drain.as_micros().min(2_000_000) as u64, Relaxed);
                 drained = true;
             }
             state.snapshot.store(snapshot.encode(), Release);

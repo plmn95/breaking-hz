@@ -3,7 +3,7 @@
 Terminal DJ instrument for macOS and Linux. Deck A starts with a breakbeat and
 deck B holds a bassline. Both are original, redistributable demo loops
 synthesized by the project before playback. They run at 120 BPM in 4/4 and
-start on a downbeat.
+start on a downbeat. The MIT License covers the source and both generated loops.
 
 ## Run
 
@@ -53,3 +53,7 @@ Rex on macOS. While the roll is active, shrink and expand the terminal. Check
 that the roll keeps playing, the waveform view returns, the bass enters on
 the queued downbeat, the cuts are clean, and quitting returns to a usable
 shell.
+
+On macOS, the controls, quarter-beat roll through a terminal resize, queued
+bass entrance, and shell restoration were verified in Rex and Ghostty. Linux
+Ghostty playback and listening checks on speakers or headphones are pending.

@@ -37,7 +37,7 @@ impl Grid {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    Capture,
+    Capture { displayed_frame: u64 },
     Halve,
     Queue,
     Stop,
@@ -54,6 +54,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn played_frame(self) -> u64 {
+        self.frame.saturating_sub(1)
+    }
+
     pub fn encode(self) -> u64 {
         let capture = self.capture.map_or(0, |beat| beat as u64 + 1);
         let division = self.division >> 1;
@@ -128,8 +132,8 @@ impl Engine {
 
         let bar = self.grid.bar() as u64;
         match command {
-            Command::Capture => {
-                let phase = (self.state.frame % bar) as usize;
+            Command::Capture { displayed_frame } => {
+                let phase = (displayed_frame % bar) as usize;
                 self.state.capture = Some(self.grid.beat(phase));
                 self.state.division = 1;
                 self.start_blend();

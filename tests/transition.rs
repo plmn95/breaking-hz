@@ -23,7 +23,9 @@ fn transition(sample_rate: u32, buffer: usize, marked_downbeat: bool) {
     let fourth_beat = (sample_rate as usize * 3).div_ceil(2);
     render(&mut engine, &mut output, fourth_beat + 100, buffer);
     assert_eq!(output, a[..output.len()]);
-    engine.command(Command::Capture);
+    engine.command(Command::Capture {
+        displayed_frame: engine.snapshot().played_frame(),
+    });
     assert_eq!(engine.snapshot().capture, Some(3));
 
     render(&mut engine, &mut output, fourth_beat + 500, buffer);
@@ -75,6 +77,19 @@ fn renders_the_demo_transition_across_rates_and_callback_sizes() {
             transition(rate, buffer, true);
         }
     }
+}
+
+#[test]
+fn capture_keeps_the_beat_shown_when_the_key_was_pressed() {
+    let grid = Grid::new(48_000);
+    let mut engine = Engine::new(grid, vec![0.0; grid.bar()], vec![0.0; grid.bar()]);
+    engine.render(grid.bar(), |_| {});
+    let displayed_frame = engine.snapshot().played_frame();
+    assert_eq!(displayed_frame, grid.bar() as u64 - 1);
+    // The device has already begun the next bar when it receives the tap.
+    engine.render(512, |_| {});
+    engine.command(Command::Capture { displayed_frame });
+    assert_eq!(engine.snapshot().capture, Some(3));
 }
 
 #[test]

@@ -90,7 +90,9 @@ pub fn run(
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
                 }
-                KeyCode::Char('r') => Command::Capture,
+                KeyCode::Char('r') => Command::Capture {
+                    displayed_frame: snapshot.played_frame(),
+                },
                 KeyCode::Char('h') => Command::Halve,
                 KeyCode::Char('b') => Command::Queue,
                 _ => continue,
@@ -115,7 +117,7 @@ fn draw(frame: &mut Frame, grid: Grid, waves: &[Waveform; 2], state: Snapshot, q
     ])
     .areas(area);
 
-    let played = state.frame.saturating_sub(1);
+    let played = state.played_frame();
     let bar = played / grid.bar() as u64;
     let phase = (played % grid.bar() as u64) as usize;
     let beat = grid.beat(phase);
