@@ -150,6 +150,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
     state: Arc<AudioState>,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = config.channels as usize;
+    let demo = engine.is_demo();
     let sample_rate = u64::from(config.sample_rate);
     let errors = Arc::clone(&state);
     let mut drained = false;
@@ -180,7 +181,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
             let frame_count = frames.len();
             engine.render_stereo(frame_count, |[left, right]| {
                 if let Some(frame) = frames.next() {
-                    if channels == 1 {
+                    if demo {
+                        frame.fill(T::from_sample(left));
+                    } else if channels == 1 {
                         frame[0] = T::from_sample((left + right) * 0.5);
                     } else {
                         frame[0] = T::from_sample(left);

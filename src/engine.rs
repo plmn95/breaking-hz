@@ -167,6 +167,9 @@ impl Channel {
         let output = std::array::from_fn(|index| {
             let low = &mut self.low[index];
             *low += (input[index] - *low) * mixer.low_pass;
+            if input[index] == 0.0 && low.abs() < f32::EPSILON {
+                *low = 0.0;
+            }
             (input[index] - (1.0 - self.bass) * *low) * self.gain
         });
         let peak = output[0]
@@ -289,6 +292,10 @@ impl Engine {
         }
     }
 
+    pub fn is_demo(&self) -> bool {
+        self.local.is_none()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.state
     }
@@ -313,6 +320,12 @@ impl Engine {
         if self.stop_left.is_some()
             || samples.is_empty()
             || (local.positions()[index].playing && (channel.gain > 0.0 || channel.fader > 0))
+            || (channel.gain > 0.0
+                && (channel.bass < 1.0 || channel.bass_eq < 100)
+                && channel
+                    .low
+                    .iter()
+                    .any(|sample| sample.abs() >= f32::EPSILON))
         {
             return false;
         }

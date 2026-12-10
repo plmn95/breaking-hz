@@ -137,3 +137,35 @@ fn three_tracks_blend_with_uninterrupted_outgoing_audio() {
     assert!(fade[0][1].abs() < b_only[b_bar][1].abs());
     assert_eq!(fade[199], [0.0, 0.0]);
 }
+
+#[test]
+fn downsampling_rejects_high_frequencies_and_keeps_dc() {
+    let source = fixture(4410, |i| [if i % 2 == 0 { 16384 } else { -16384 }, 8192]);
+    let audio = decode_wav(&source, 22_050).unwrap();
+    assert_eq!(audio.len(), 2205);
+    for (frame, &[left, right]) in audio.iter().enumerate().skip(32).take(2141) {
+        assert!(
+            left.abs() < 0.001,
+            "aliased sample at frame {frame}: {left}"
+        );
+        assert!(
+            (right - 0.25).abs() < 0.00001,
+            "DC changed at frame {frame}: {right}"
+        );
+    }
+}
+
+#[test]
+fn loading_waits_for_an_open_decks_eq_tail_to_decay() {
+    let mut engine = Engine::local(Grid::new(DEVICE));
+    let mut a = vec![[0.5; 2]; 512];
+    let mut b = vec![[0.25; 2]; 512];
+    assert!(engine.load(Deck::A, &mut a));
+    engine.command(Command::Play(Deck::A));
+    engine.command(Command::BassEq(Deck::A, Step::Down));
+    engine.render_stereo(512, |_| {});
+    assert!(!engine.track_positions()[0].playing);
+    assert!(!engine.load(Deck::A, &mut b));
+    engine.render_stereo(1000, |_| {});
+    assert!(engine.load(Deck::A, &mut b));
+}

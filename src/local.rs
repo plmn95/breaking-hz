@@ -80,6 +80,10 @@ pub fn decode_wav(bytes: &[u8], device_rate: u32) -> io::Result<Vec<Stereo>> {
         let offset = frame * 4 + channel * 2;
         i16::from_le_bytes([data[offset], data[offset + 1]]) as f32 / 32768.0
     };
+    if device_rate < rate {
+        downsample(&mut samples, length, source_len, rate, device_rate, sample);
+        return Ok(samples);
+    }
     for frame in 0..length {
         let position = frame as u64 * rate;
         let left = (position / device_rate) as usize;
@@ -91,6 +95,57 @@ pub fn decode_wav(bytes: &[u8], device_rate: u32) -> io::Result<Vec<Stereo>> {
         }));
     }
     Ok(samples)
+}
+
+fn downsample(
+    output: &mut Vec<Stereo>,
+    length: usize,
+    source_len: usize,
+    source_rate: u64,
+    device_rate: u64,
+    sample: impl Fn(usize, usize) -> f32,
+) {
+    // Precompute a windowed low-pass kernel for fractional source positions.
+    const PHASES: u64 = 128;
+    let ratio = device_rate as f64 / source_rate as f64;
+    let radius = (16.0 / ratio).ceil() as i64;
+    let kernels: Vec<Vec<f32>> = (0..PHASES)
+        .map(|phase| {
+            let fraction = phase as f64 / PHASES as f64;
+            let mut taps: Vec<_> = (-radius..=radius)
+                .map(|offset| {
+                    let distance = offset as f64 - fraction;
+                    let width = distance / radius as f64;
+                    if width.abs() >= 1.0 {
+                        return 0.0;
+                    }
+                    let angle = std::f64::consts::PI * ratio * 0.94 * distance;
+                    let sinc = if angle == 0.0 {
+                        1.0
+                    } else {
+                        angle.sin() / angle
+                    };
+                    (sinc * (1.0 + (std::f64::consts::PI * width).cos())) as f32
+                })
+                .collect();
+            let scale: f32 = taps.iter().sum();
+            taps.iter_mut().for_each(|tap| *tap /= scale);
+            taps
+        })
+        .collect();
+    for frame in 0..length {
+        let position = frame as u64 * source_rate;
+        let center = (position / device_rate) as i64;
+        let phase = (position % device_rate) * PHASES / device_rate;
+        let mut stereo = [0.0; 2];
+        for (offset, &tap) in (-radius..=radius).zip(&kernels[phase as usize]) {
+            let index = (center + offset).clamp(0, source_len as i64 - 1) as usize;
+            for (channel, value) in stereo.iter_mut().enumerate() {
+                *value += sample(index, channel) * tap;
+            }
+        }
+        output.push(stereo);
+    }
 }
 
 #[derive(Clone, Copy, Default)]

@@ -217,7 +217,12 @@ impl Library {
                 }
                 _ => {}
             },
-            Focus::Playback => {}
+            Focus::Playback => {
+                if key.code == KeyCode::Char('/') {
+                    self.focus = Focus::Search;
+                    return false;
+                }
+            }
         }
 
         let KeyCode::Char(c) = key.code else {
@@ -367,7 +372,7 @@ impl Library {
             Focus::Search => format!("Search > {}  (Enter: results)", self.query),
             Focus::Grid(deck, value) => format!("{} BPM seconds > {value}", deck_name(*deck)),
             Focus::Results => "Tab Close / Find ↑↓ 1 A 2 B Q Quit".into(),
-            Focus::Playback => "Tab Browse · Q Quit".into(),
+            Focus::Playback => "Tab Browse / Find · Q Quit".into(),
         };
         let notice = self.loading.as_ref().map_or_else(
             || self.notice.clone(),
