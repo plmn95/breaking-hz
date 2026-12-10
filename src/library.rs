@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use breaking_hz::engine::{ChannelStatus, Command, Deck};
-use breaking_hz::local::{Stereo, TrackPosition, read_wav};
+use breaking_hz::local::{BeatGrid, Stereo, TrackPosition, read_wav};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -14,7 +14,8 @@ use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use rtrb::{Consumer, Producer};
 
-use crate::ui::{DeckView, Waveform, mixer_command, mixer_line};
+use crate::local_wave::LocalWave;
+use crate::ui::{mixer_command, mixer_line};
 use crate::{AudioState, LoadResult};
 
 struct Entry {
@@ -26,7 +27,7 @@ struct Entry {
 struct TrackView {
     name: String,
     length: usize,
-    wave: Box<Waveform>,
+    wave: LocalWave,
     grid: Option<(u32, usize)>,
 }
 
@@ -244,7 +245,7 @@ impl Library {
                 } else if let Some(track) = &self.tracks[deck as usize] {
                     let value = track.grid.map_or_else(String::new, |(bpm, frame)| {
                         format!(
-                            "{} {:.4}",
+                            "{} {:.9}",
                             bpm as f64 / 1000.0,
                             frame as f64 / f64::from(rate)
                         )
@@ -283,7 +284,7 @@ impl Library {
                 view: TrackView {
                     name: worker_name,
                     length: samples.len(),
-                    wave: Box::new(Waveform::stereo(&samples)),
+                    wave: LocalWave::new(&samples, rate),
                     grid: None,
                 },
                 samples,
@@ -361,11 +362,13 @@ impl Library {
         }
 
         let browse = matches!(self.focus, Focus::Results | Focus::Search);
-        let [header, a, b, results] = Layout::vertical([
-            Constraint::Length(4),
+        let show_overview = area.height >= 14;
+        let deck_height = 4 + u16::from(show_overview);
+        let [header, a, b, footer] = Layout::vertical([
             Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(2),
+            Constraint::Length(deck_height),
+            Constraint::Length(deck_height),
+            Constraint::Min(u16::from(browse)),
         ])
         .areas(area);
         let hint = match &self.focus {
@@ -380,10 +383,19 @@ impl Library {
         );
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(hint),
+                Line::from(
+                    if browse
+                        && footer.height == 1
+                        && !notice.is_empty()
+                        && !matches!(self.focus, Focus::Search)
+                    {
+                        notice.as_str()
+                    } else {
+                        &hint
+                    },
+                ),
                 Line::from("A: A Play S Cue D Arm G Grid"),
                 Line::from("B: J Play K Cue L Arm H Grid"),
-                Line::from(notice),
             ]),
             header,
         );
@@ -408,36 +420,55 @@ impl Library {
                     .length
                     .saturating_sub(position.cursor)
                     .div_ceil(rate as usize);
-                let bpm = track.grid.map_or_else(
-                    || "—".into(),
-                    |(bpm, _)| format!("{:.1}", bpm as f64 / 1000.0),
-                );
+                let bpm = track
+                    .grid
+                    .map_or_else(|| "—".into(), |(bpm, _)| (bpm as f64 / 1000.0).to_string());
                 lines.push(Line::from(format!(
                     "{label} {status} {remaining}s {bpm} BPM · {}",
                     track.name
                 )));
-                lines.push(track.wave.line(
+                let grid = track
+                    .grid
+                    .map(|(bpm, downbeat)| BeatGrid::new(rate, bpm, downbeat));
+                lines.extend(track.wave.detail(
                     deck_area.width,
+                    rate,
                     track.length,
-                    DeckView {
-                        color,
-                        phase: Some(position.cursor),
-                        loop_region: None,
-                        queued: false,
-                    },
+                    position.cursor,
+                    grid.as_ref(),
+                    color,
                 ));
+                if show_overview {
+                    lines.push(track.wave.overview(
+                        deck_area.width,
+                        track.length,
+                        position.cursor,
+                        color,
+                    ));
+                }
             } else {
                 lines.push(Line::from(format!("{label} Empty")));
-                lines.push(Line::default());
+                lines.resize(usize::from(deck_height - 1), Line::default());
             }
             lines.push(mixer_line(channels[index], volume, eq, color));
             frame.render_widget(Paragraph::new(lines), deck_area);
         }
 
-        if browse {
+        if !browse {
+            if footer.height > 0 {
+                frame.render_widget(Paragraph::new(notice), footer);
+            }
+        } else {
+            let mut results = footer;
+            if !notice.is_empty() && results.height > 1 {
+                let [status, list] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(results);
+                frame.render_widget(Paragraph::new(notice), status);
+                results = list;
+            }
             let block = Block::bordered().title(format!(" WAVs ({}) ", self.matches.len()));
             let inner = block.inner(results);
-            if inner.height == 0 {
+            if results.height < 3 {
                 let selected = self
                     .matches
                     .get(self.selected)
@@ -495,6 +526,124 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
     use rtrb::RingBuffer;
+
+    #[test]
+    fn local_waveforms_follow_the_cursor_in_playback_and_browser() {
+        let rate = 8_000;
+        let downbeat = 9_600;
+        let mut samples = vec![[0.1, -0.1]; rate as usize * 16];
+        samples[0][1] = -1.0; // A transient in the quiet intro.
+        samples[12_000..60_000].fill([0.1, -0.9]);
+        let make_track = |name: &str, grid| TrackView {
+            name: name.into(),
+            length: samples.len(),
+            wave: LocalWave::new(&samples, rate),
+            grid,
+        };
+        let mut library = Library {
+            tracks: [
+                Some(make_track("Intro.wav", Some((123_456, downbeat)))),
+                Some(make_track("Bass.wav", None)),
+            ],
+            entries: vec![Entry {
+                path: "Bass.wav".into(),
+                name: "Bass.wav".into(),
+                search_name: "bass.wav".into(),
+            }],
+            matches: vec![0],
+            query: String::new(),
+            selected: 0,
+            focus: Focus::Playback,
+            loading: None,
+            notice: String::new(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
+        let mut display = |library: &Library, width, height, cursor, playing| {
+            terminal.backend_mut().resize(width, height);
+            terminal
+                .draw(|frame| {
+                    let position = TrackPosition {
+                        cursor,
+                        playing,
+                        armed: false,
+                    };
+                    library.draw(frame, rate, [position; 2], [ChannelStatus::default(); 2]);
+                })
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let row = |buffer: &ratatui::buffer::Buffer, y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let check_grid = |buffer: &ratatui::buffer::Buffer, y, bpm: u64, cursor| {
+            let width = usize::from(buffer.area.width);
+            let mut expected = vec![' '; width];
+            for beat in 0u64..100 {
+                let frame = downbeat + (beat * u64::from(rate) * 60_000).div_ceil(bpm) as usize;
+                if frame >= samples.len() {
+                    break;
+                }
+                let offset = frame as i64 - cursor as i64;
+                let x = width as i64 / 4
+                    - (-(offset + 1) * width as i64).div_euclid(i64::from(rate) * 4)
+                    - 1;
+                if (0..width as i64).contains(&x) {
+                    expected[x as usize] = if beat % 4 == 0 { '┃' } else { '│' };
+                }
+            }
+            assert_eq!(row(buffer, y), expected.into_iter().collect::<String>());
+            assert!(
+                buffer[(width as u16 / 4, y)]
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            );
+        };
+
+        let cue = display(&library, 36, 12, downbeat, false);
+        assert!(row(&cue, 3).contains("A Loaded"));
+        assert!(row(&cue, 7).contains("B Loaded"));
+        assert!(row(&cue, 6).contains("Vol Z/X"));
+        assert!(row(&cue, 10).contains("Vol U/I"));
+        assert_eq!(row(&cue, 9), " ".repeat(36));
+        assert_eq!(cue[(9, 4)].symbol(), "▁");
+        assert_eq!(cue[(9, 4)].fg, Color::Cyan);
+        assert_eq!(cue[(9, 8)].fg, Color::Magenta);
+        check_grid(&cue, 5, 123_456, downbeat);
+
+        library.tracks[1].as_mut().unwrap().grid = Some((180_000, downbeat));
+        library.focus = Focus::Results;
+        let cursor = downbeat + 4_000;
+        let playing = display(&library, 36, 12, cursor, true);
+        assert!(row(&playing, 11).starts_with("> Bass.wav"));
+        assert_eq!(playing[(9, 4)].symbol(), "█");
+        assert_eq!(row(&playing, 4), row(&playing, 8));
+        check_grid(&playing, 5, 123_456, cursor);
+        check_grid(&playing, 9, 180_000, cursor);
+
+        let wide = display(&library, 64, 16, cursor, true);
+        check_grid(&wide, 5, 123_456, cursor);
+        check_grid(&wide, 10, 180_000, cursor);
+        assert_eq!(wide[(16, 4)].symbol(), "█");
+        assert_eq!(wide[(0, 6)].symbol(), "▁");
+        assert_eq!(wide[(16, 6)].symbol(), "█");
+        assert!(wide[(6, 6)].modifier.contains(Modifier::REVERSED));
+
+        let end = display(&library, 36, 12, samples.len(), false);
+        assert_eq!(
+            &row(&end, 9).chars().skip(9).collect::<String>(),
+            &" ".repeat(27)
+        );
+        assert_eq!(end[(9, 8)].symbol(), " ");
+        check_grid(&end, 9, 180_000, samples.len());
+
+        library.focus = Focus::Playback;
+        let returned = display(&library, 36, 12, downbeat, false);
+        assert_eq!(row(&returned, 4), row(&cue, 4));
+        check_grid(&returned, 5, 123_456, downbeat);
+        check_grid(&returned, 9, 180_000, downbeat);
+    }
 
     #[test]
     fn search_keeps_literal_digits_and_spaces_and_loads_from_result_focus() {

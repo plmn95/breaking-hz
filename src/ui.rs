@@ -30,18 +30,6 @@ impl Waveform {
         }))
     }
 
-    pub fn stereo(samples: &[[f32; 2]]) -> Self {
-        Self(std::array::from_fn(|column| {
-            let start = column * samples.len() / WAVE_COLUMNS;
-            let end = ((column + 1) * samples.len() / WAVE_COLUMNS).max(start + 1);
-            samples[start..end]
-                .iter()
-                .flat_map(|frame| frame.iter())
-                .map(|sample| sample.abs())
-                .fold(0.0, f32::max)
-        }))
-    }
-
     pub(crate) fn line(&self, width: u16, length: usize, deck: DeckView) -> Line<'static> {
         let width = width as usize;
         let glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
