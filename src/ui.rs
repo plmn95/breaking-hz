@@ -215,6 +215,49 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    fn waveform_cursor_wraps_inside_the_captured_slice() {
+        let grid = Grid::new(8_000);
+        let waves = [Waveform([0.6; WAVE_COLUMNS]), Waveform([0.3; WAVE_COLUMNS])];
+        let mut terminal = Terminal::new(TestBackend::new(72, 16)).unwrap();
+        let width = 70;
+        let column = |frame: usize| frame * width / grid.bar();
+        let source = grid.beat_start(3);
+
+        for division in [1, 2, 4] {
+            let length = grid.beat_start(1) / division;
+            for (played, offset) in [
+                (grid.bar(), 0),
+                (grid.bar() - 1, length - 1),
+                (grid.bar() + length - 1, length - 1),
+                (grid.bar() + length, 0),
+            ] {
+                let snapshot = Snapshot {
+                    frame: played as u64 + 1,
+                    capture: Some(3),
+                    division,
+                    ..Snapshot::default()
+                };
+                terminal
+                    .draw(|frame| draw(frame, grid, &waves, snapshot, false))
+                    .unwrap();
+                for x in 0..width {
+                    let cell = &terminal.backend().buffer()[(x as u16 + 1, 3)];
+                    assert_eq!(
+                        cell.modifier.contains(Modifier::REVERSED),
+                        x == column(source + offset),
+                        "cursor at division {division}, played {played}, column {x}"
+                    );
+                    assert_eq!(
+                        cell.bg == Color::DarkGray,
+                        (column(source)..=column(source + length - 1)).contains(&x),
+                        "highlight at division {division}, played {played}, column {x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rolling_view_returns_after_a_resize() {
         let grid = Grid::new(8_000);
         let waves = [Waveform([0.6; WAVE_COLUMNS]), Waveform([0.3; WAVE_COLUMNS])];
