@@ -188,6 +188,7 @@ impl TrackPosition {
 }
 
 /// A manual grid starting at the first downbeat, in output-device frames.
+#[derive(Clone, Copy)]
 pub struct BeatGrid {
     beat_numerator: u128,
     bpm_milli: u128,
@@ -447,13 +448,17 @@ impl Track {
         self.first_sample = false;
     }
 
-    fn next_bar(&self, rate: u32) -> Option<u64> {
+    fn next_boundary(&self, rate: u32, timing: LaunchTiming) -> Option<u64> {
         let cue = self.cue();
-        let bar = u64::from(rate) * 240_000;
+        let interval = u64::from(rate)
+            * match timing {
+                LaunchTiming::Beat => 60_000,
+                LaunchTiming::Bar => 240_000,
+            };
         let target = if self.cursor < cue {
             cue
         } else {
-            cue + ((self.cursor - cue) / bar + 1) * bar
+            cue + ((self.cursor - cue) / interval + 1) * interval
         };
         self.can_reach(target).then_some(target)
     }
@@ -534,6 +539,13 @@ pub enum TransportNotice {
     BadLaunchCue,
     PrepTransportBlocked,
     InvalidGrid,
+    SyncBlocked,
+    SyncA,
+    SyncB,
+    Paused,
+    Resumed,
+    Cancelled,
+    NoBeat,
 }
 
 impl TransportNotice {
@@ -555,9 +567,22 @@ impl TransportNotice {
             14 => "Cue off grid. Open Prep, press C",
             15 => "Prep blocked by active mix/arm",
             16 => "Grid outside track or BPM range",
+            17 => "Sync needs two grids and no pending launch",
+            18 => "A matched to B · S resets at cue",
+            19 => "B matched to A · K resets at cue",
+            20 => "Paused · pending launch cleared",
+            21 => "Playing",
+            22 => "Launch cancelled",
+            23 => "Reference ends before next beat",
             _ => return None,
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LaunchTiming {
+    Beat,
+    Bar,
 }
 
 pub(crate) struct Transport {
@@ -603,7 +628,7 @@ impl Transport {
                 },
                 armed,
                 playing: track.playing,
-                synced: track.playing && track.matched_bpm.is_some(),
+                synced: track.matched_bpm.is_some(),
                 reference: reference == Some(index),
             }
         })
@@ -645,6 +670,67 @@ impl Transport {
             }
             track.playing = true;
         }
+    }
+
+    pub(crate) fn toggle(&mut self, deck: Deck, rate: u32) {
+        let index = deck as usize;
+        let track = &mut self.tracks[index];
+        if track.samples.is_empty() {
+            return;
+        }
+        track.prep_fade.restart(rate);
+        if track.playing {
+            track.playing = false;
+            track.nudge = Nudge::default();
+            self.launch = None;
+            self.reference = None;
+            self.notice = Some(TransportNotice::Paused);
+        } else {
+            self.notice = Some(TransportNotice::Resumed);
+            self.play(deck);
+        }
+    }
+
+    pub(crate) fn sync(&mut self, deck: Deck, rate: u32) {
+        let index = deck as usize;
+        let reference = &self.tracks[1 - index];
+        if self.launch.is_some()
+            || self
+                .tracks
+                .iter()
+                .any(|t| t.bpm_milli == 0 || t.samples.is_empty())
+        {
+            self.notice = Some(TransportNotice::SyncBlocked);
+            return;
+        }
+        let bpm = reference.bpm();
+        let beat = i128::from(rate) * 60_000;
+        let phase = i128::from(reference.cursor) - i128::from(reference.cue());
+        let align = reference.playing && self.tracks[index].playing;
+        self.reference = reference.playing.then_some(1 - index);
+        let track = &mut self.tracks[index];
+        if track.playing {
+            track.prep_fade.restart(rate);
+        }
+        if align {
+            let current = i128::from(track.cursor) - i128::from(track.cue());
+            let delta = (phase - current + beat / 2).rem_euclid(beat) - beat / 2;
+            let mut target = i128::from(track.cursor) + delta;
+            if target < 0 {
+                target += beat;
+            }
+            if target >= i128::from(track.end()) {
+                target -= beat;
+            }
+            if (0..i128::from(track.end())).contains(&target) {
+                track.cursor = target as u64;
+                track.click_previous = None;
+            }
+        }
+        track.matched_bpm = Some(bpm);
+        track.nudge = Nudge::default();
+        track.update_filter();
+        self.notice = Some([TransportNotice::SyncA, TransportNotice::SyncB][index]);
     }
 
     pub(crate) fn cue(&mut self, deck: Deck) {
@@ -717,7 +803,34 @@ impl Transport {
         self.metronome = deck;
     }
 
-    pub(crate) fn arm(&mut self, deck: Deck, rate: u32) {
+    pub(crate) fn launch_wait(&self) -> u64 {
+        let Some((incoming, target)) = self.launch else {
+            return 0;
+        };
+        let track = &self.tracks[1 - incoming];
+        let distance = target.saturating_sub(track.cursor);
+        let nudged = distance
+            .div_ceil(track.step())
+            .min(u64::from(track.nudge.frames));
+        nudged
+            + distance
+                .saturating_sub(nudged * track.step())
+                .div_ceil(u64::from(track.bpm()))
+    }
+
+    pub(crate) fn queue(&mut self, deck: Deck, rate: u32, timing: LaunchTiming) {
+        if self
+            .launch
+            .is_some_and(|(incoming, _)| incoming == deck as usize)
+        {
+            self.launch = None;
+            self.notice = Some(TransportNotice::Cancelled);
+            return;
+        }
+        self.arm(deck, rate, timing);
+    }
+
+    pub(crate) fn arm(&mut self, deck: Deck, rate: u32, timing: LaunchTiming) {
         use TransportNotice::*;
         let index = deck as usize;
         let track = &self.tracks[index];
@@ -736,13 +849,17 @@ impl Transport {
             [NeedGridA, NeedGridB][1 - index]
         } else if !reference.playing {
             [PlayA, PlayB][1 - index]
-        } else if let Some(target) = reference.next_bar(rate) {
+        } else if let Some(target) = reference.next_boundary(rate, timing) {
             self.reference = Some(1 - index);
             self.launch = Some((index, target));
             self.notice = None;
             return;
         } else {
-            [NoBarA, NoBarB][1 - index]
+            if timing == LaunchTiming::Beat {
+                NoBeat
+            } else {
+                [NoBarA, NoBarB][1 - index]
+            }
         };
         self.notice = Some(notice);
     }

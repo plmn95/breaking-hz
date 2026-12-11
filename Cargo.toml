@@ -10,3 +10,5 @@ cpal = "0.18.2"
 crossterm = "0.29.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 rtrb = "0.4.1"
+libc = "0.2"
+signal-hook = "0.3"

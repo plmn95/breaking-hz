@@ -1,7 +1,11 @@
 mod library;
+mod live_pixels;
 mod local_wave;
 mod prep;
+mod pulse;
+mod spectrum;
 mod tempo;
+mod terminal;
 mod ui;
 
 use std::error::Error;
@@ -16,11 +20,11 @@ use std::time::{Duration, Instant};
 
 use breaking_hz::demo;
 use breaking_hz::engine::{ChannelStatus, Command, Deck, Engine, Grid, Snapshot};
-use breaking_hz::local::{PreparedGrid, Stereo};
+use breaking_hz::local::{PreparedGrid, Stereo, TrackPosition};
 
 type LoadRequest = (Deck, Vec<Stereo>, Option<PreparedGrid>);
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, I24, SampleFormat, SizedSample};
+use cpal::{FromSample, I24, SampleFormat, SizedSample, StreamInstant};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 const COMMAND_CAPACITY: usize = 32;
@@ -32,8 +36,9 @@ struct AudioState {
     tracks: [AtomicU64; 2],
     refused_cues: AtomicU64,
     transport_notice: AtomicU64,
+    launch_wait: AtomicU64,
     failed: AtomicBool,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     drain_micros: AtomicU64,
 }
 
@@ -44,10 +49,17 @@ struct LoadResult {
     buffer: Vec<Stereo>,
 }
 
+#[derive(Clone, Copy)]
+struct VisualPoint {
+    playback: StreamInstant,
+    decks: [TrackPosition; 2],
+}
+
 struct AudioInputs {
     commands: Consumer<Command>,
     loads: Consumer<LoadRequest>,
     results: Producer<LoadResult>,
+    visuals: Option<Producer<VisualPoint>>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -81,10 +93,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (commands, receive) = RingBuffer::new(COMMAND_CAPACITY);
     let (loads, pending) = RingBuffer::new(1);
     let (completed, results) = RingBuffer::new(1);
+    let (visuals, timeline) = RingBuffer::new(128);
     let inputs = AudioInputs {
         commands: receive,
         loads: pending,
         results: completed,
+        visuals: library.is_some().then_some(visuals),
     };
     let state = Arc::new(AudioState {
         snapshot: AtomicU64::new(engine.snapshot().encode()),
@@ -113,15 +127,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     .map_err(|error| format!("Could not open the default audio output stream: {error}"))?;
 
+    terminal::monitor(state.stop.clone())?;
     let restore = RestoreTerminal;
     let mut terminal = ratatui::try_init()?;
     stream
         .play()
         .map_err(|error| format!("Could not start the default audio output stream: {error}"))?;
     let result = match (library, waves) {
-        (Some(library), _) => {
-            library.run(&mut terminal, sample_rate, &state, commands, loads, results)
-        }
+        (Some(library), _) => library.run(
+            &mut terminal,
+            sample_rate,
+            &state,
+            library::MixerChannels {
+                commands,
+                loads,
+                results,
+                timeline,
+            },
+            &stream,
+        ),
         (_, Some(waves)) => ui::run(&mut terminal, grid, &waves, &state, commands),
         _ => unreachable!(),
     };
@@ -227,8 +251,16 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     }
                 }
             });
-            for (slot, position) in state.tracks.iter().zip(engine.track_positions()) {
+            state.launch_wait.store(engine.launch_wait(), Relaxed);
+            let decks = engine.track_positions();
+            for (slot, position) in state.tracks.iter().zip(decks) {
                 slot.store(position.encode(), Relaxed);
+            }
+            if let Some(visuals) = &mut inputs.visuals {
+                let buffer = Duration::from_secs_f64(frame_count as f64 / sample_rate as f64);
+                if let Some(playback) = info.timestamp().playback.checked_add(buffer) {
+                    let _ = visuals.push(VisualPoint { playback, decks });
+                }
             }
             let snapshot = engine.snapshot();
             if snapshot.stopped && !drained {
