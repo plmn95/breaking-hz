@@ -558,7 +558,11 @@ fn metronome_follows_the_trusted_grid_after_seeking_late() {
     let anchor = rate as usize * 7;
     let grid = BeatGrid::new(rate, bpm, anchor);
     let mut engine = Engine::local(Grid::new(rate));
-    assert!(engine.load(Deck::A, &mut vec![[0.0; 2]; rate as usize * 50]));
+    let mut track = vec![[0.0; 2]; rate as usize * 50];
+    for beat in 0..=78 {
+        track[grid.frame_at_beat(beat) as usize][1] = 0.5;
+    }
+    assert!(engine.load(Deck::A, &mut track));
     engine.command(Command::SetGrid(Deck::A, bpm, anchor));
     engine.command(Command::Metronome(Some(Deck::A)));
     engine.command(Command::Play(Deck::A));
@@ -569,13 +573,18 @@ fn metronome_follows_the_trusted_grid_after_seeking_late() {
     );
 
     let early = render(&mut engine, 4);
-    assert_eq!(early[0], [0.0; 2]);
+    assert_eq!(early[0], [0.0, 0.25]);
     assert!(early[1][0] > 0.05, "accent must start on the grid anchor");
 
     let late = grid.frame_at_beat(77) as usize;
     engine.command(Command::PrepTransport(Deck::A, Some(late - 9)));
     let click = render(&mut engine, 13);
-    assert!(click[..10].iter().all(|sample| *sample == [0.0; 2]));
+    assert!(click[..9].iter().all(|sample| *sample == [0.0; 2]));
+    assert_eq!(click[9][0], 0.0);
+    assert!(
+        click[9][1] > 0.04,
+        "late beat must start at the click onset"
+    );
     assert!(
         (0.04..0.06).contains(&click[10][0]),
         "late unaccented click: {click:?}"
@@ -584,5 +593,29 @@ fn metronome_follows_the_trusted_grid_after_seeking_late() {
     engine.command(Command::Metronome(None));
     let next = grid.frame_at_beat(78) as usize;
     engine.command(Command::PrepTransport(Deck::A, Some(next - 2)));
-    assert_eq!(render(&mut engine, 6), [[0.0; 2]; 6]);
+    let click_off = render(&mut engine, 6);
+    assert!(click_off.iter().all(|sample| sample[0] == 0.0));
+    assert!(click_off[2][1] > 0.0);
+}
+
+#[test]
+fn prep_fades_through_seek_and_pause_on_an_audible_deck() {
+    let rate = 8_000;
+    let mut engine = Engine::local(Grid::new(rate));
+    let mut track = vec![[0.5; 2]; rate as usize * 2];
+    track[rate as usize..].fill([-0.5; 2]);
+    assert!(engine.load(Deck::A, &mut track));
+    engine.command(Command::PrepTransport(Deck::A, None));
+    engine.render_stereo(100, |_| {});
+    assert_eq!(render(&mut engine, 1)[0], [0.25; 2]);
+
+    engine.command(Command::PrepTransport(Deck::A, Some(rate as usize)));
+    let seek = render(&mut engine, 41);
+    assert_eq!(seek[0], [0.25; 2]);
+    assert_eq!(seek[40], [-0.25; 2]);
+
+    engine.command(Command::PrepTransport(Deck::A, None));
+    let pause = render(&mut engine, 41);
+    assert_eq!(pause[0], [-0.25; 2]);
+    assert_eq!(pause[40], [0.0; 2]);
 }

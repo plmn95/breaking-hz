@@ -314,6 +314,34 @@ impl Nudge {
 }
 
 #[derive(Default)]
+struct PrepFade {
+    last: Stereo,
+    start: Stereo,
+    remaining: u32,
+    length: u32,
+}
+
+impl PrepFade {
+    fn restart(&mut self, rate: u32) {
+        self.start = self.last;
+        self.length = rate.div_ceil(200);
+        self.remaining = self.length;
+    }
+
+    fn render(&mut self, mut sample: Stereo) -> Stereo {
+        if self.remaining > 0 {
+            let weight = self.remaining as f32 / self.length as f32;
+            sample = std::array::from_fn(|channel| {
+                sample[channel] + (self.start[channel] - sample[channel]) * weight
+            });
+            self.remaining -= 1;
+        }
+        self.last = sample;
+        sample
+    }
+}
+
+#[derive(Default)]
 struct Track {
     samples: Vec<Stereo>,
     // Source frames in units of 1/native BPM (milli-BPM). Each output
@@ -330,6 +358,7 @@ struct Track {
     launch_cue: LaunchCue,
     click_previous: Option<u64>,
     click_left: u32,
+    prep_fade: PrepFade,
 }
 
 impl Track {
@@ -443,7 +472,7 @@ impl Track {
 
     fn next(&mut self, filter: &RepitchFilter, rate: u32) -> Stereo {
         if !self.playing {
-            return [0.0; 2];
+            return self.prep_fade.render([0.0; 2]);
         }
         let denominator = self.denominator();
         let position = if std::mem::take(&mut self.first_sample) {
@@ -482,7 +511,7 @@ impl Track {
         self.cursor = (self.cursor + step).min(self.end());
         self.playing = self.cursor < self.end();
         self.nudge.advance();
-        sample
+        self.prep_fade.render(sample)
     }
 }
 
@@ -595,6 +624,7 @@ impl Transport {
         track.launch_cue = LaunchCue::GridStart;
         track.click_previous = None;
         track.click_left = 0;
+        track.prep_fade = PrepFade::default();
         track.reset_rate();
         if self.reference == Some(deck as usize) {
             self.reference = None;
@@ -621,6 +651,7 @@ impl Transport {
         let track = &mut self.tracks[deck as usize];
         track.cursor = track.cue();
         track.playing = false;
+        track.prep_fade = PrepFade::default();
         track.reset_rate();
         self.launch = None;
         if self.reference == Some(deck as usize) {
@@ -651,15 +682,20 @@ impl Transport {
         }
     }
 
-    pub(crate) fn prep_transport(&mut self, deck: Deck, seek: Option<usize>) {
+    pub(crate) fn prep_transport(&mut self, deck: Deck, seek: Option<usize>, rate: u32) {
         let index = deck as usize;
-        if self.launch.is_some() || (self.tracks[index].playing && self.tracks[1 - index].playing) {
+        if self.launch.is_some()
+            || (self.tracks[1 - index].playing && (self.tracks[index].playing || seek.is_none()))
+        {
             self.notice = Some(TransportNotice::PrepTransportBlocked);
             return;
         }
         let track = &mut self.tracks[index];
         if track.samples.is_empty() {
             return;
+        }
+        if track.playing || seek.is_none() {
+            track.prep_fade.restart(rate);
         }
         if let Some(frame) = seek {
             track.cursor = frame.min(track.samples.len() - 1) as u64 * track.denominator();
@@ -745,6 +781,7 @@ impl Transport {
             let cue = track.launch_position(rate).expect("validated launch cue");
             track.cursor = (cue + overshoot).min(track.end() - 1);
             track.click_previous = cue.checked_sub(1);
+            track.prep_fade = PrepFade::default();
             track.first_sample = true;
             track.playing = true;
             track.matched_bpm = Some(bpm);

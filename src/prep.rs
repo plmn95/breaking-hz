@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use breaking_hz::local::{LaunchCue, PreparedGrid};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Prep {
     pub bpm: u32,
     pub anchor: f64,
@@ -33,12 +33,18 @@ impl Prep {
             let bar = ((seconds - self.anchor) / self.bar_seconds()).round();
             if !seconds.is_finite()
                 || bar < 0.0
+                || bar > u64::MAX as f64
                 || (self.anchor + bar * self.bar_seconds() - seconds).abs() > 1e-8
-                || Self::frame(seconds, rate) >= length
             {
+                return LaunchCue::Incompatible;
+            }
+            let bar = bar as u64;
+            let bpm = u128::from(self.bpm);
+            let position = anchor as u128 * bpm + u128::from(bar) * u128::from(rate) * 240_000;
+            if position >= length as u128 * bpm {
                 LaunchCue::Incompatible
             } else {
-                LaunchCue::Bar(bar as u64)
+                LaunchCue::Bar(bar)
             }
         });
         Some(PreparedGrid {
@@ -65,7 +71,8 @@ impl Prep {
             .ok_or_else(invalid)?;
         let anchor = fields
             .next()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
             .ok_or_else(invalid)?;
         let cue = match fields.next() {
             Some("-") => None,
@@ -118,11 +125,33 @@ pub fn record_directory() -> Option<PathBuf> {
 }
 
 pub fn record_path(directory: &Path, bytes: &[u8]) -> PathBuf {
-    // Stable FNV-1a over the original file, shared by byte-identical copies.
-    let digest = bytes
-        .iter()
-        .fold(0x6c62272e07bb014262b821756295c58du128, |hash, byte| {
-            (hash ^ u128::from(*byte)).wrapping_mul(0x1000000000000000000013b)
-        });
+    const FNV1A_128_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const FNV1A_128_PRIME: u128 = 0x1000000000000000000013b;
+    let digest = bytes.iter().fold(FNV1A_128_OFFSET, |hash, byte| {
+        (hash ^ u128::from(*byte)).wrapping_mul(FNV1A_128_PRIME)
+    });
     directory.join(format!("{digest:032x}.txt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fractional_bar_in_the_final_frame_is_a_valid_launch_cue() {
+        let mut prep = Prep {
+            bpm: 399_933,
+            anchor: 0.0,
+            cue: None,
+        };
+        prep.cue = Some(prep.bar_seconds());
+        assert!(matches!(
+            prep.engine(8_000, 4_801).unwrap().cue,
+            LaunchCue::Bar(1)
+        ));
+        assert!(matches!(
+            prep.engine(8_000, 4_800).unwrap().cue,
+            LaunchCue::Incompatible
+        ));
+    }
 }

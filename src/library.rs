@@ -67,6 +67,7 @@ struct TrackView {
     length: usize,
     wave: LocalWave,
     prep: Option<Prep>,
+    saved_prep: Option<Prep>,
     record: Option<PathBuf>,
     read_notice: String,
 }
@@ -462,19 +463,27 @@ impl Library {
                 let bar = ((seconds - prep.anchor) / prep.bar_seconds())
                     .round()
                     .max(0.0);
-                let cue = prep.anchor + bar * prep.bar_seconds();
-                if Prep::frame(cue, rate) >= track.length {
+                prep.cue = Some(prep.anchor + bar * prep.bar_seconds());
+                if !prep
+                    .engine(rate, track.length)
+                    .is_some_and(|grid| matches!(grid.cue, LaunchCue::Bar(_)))
+                {
                     self.notice = "Bar outside track. Seek earlier.".into();
                     return;
                 }
-                prep.cue = Some(cue);
                 None
             }
             KeyCode::Char('x' | 'X') if track.prep.is_some() => {
                 prep.cue = None;
                 None
             }
-            KeyCode::Char('y' | 'Y') if track.prep.is_some() => None,
+            KeyCode::Char('y' | 'Y') if track.prep.is_some() => {
+                if track.prep == track.saved_prep {
+                    self.notice = "No unsaved prep changes".into();
+                    return;
+                }
+                None
+            }
             _ => return,
         };
         if let Some(command) = command {
@@ -498,15 +507,31 @@ impl Library {
             *notice = "Grid outside track or BPM range".into();
             return false;
         };
+        let current = track
+            .record
+            .as_deref()
+            .and_then(|path| match Prep::read(path) {
+                Ok(prep) => Some(prep),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Some(None),
+                Err(_) => None,
+            });
+        if current.is_some_and(|current| current != track.saved_prep) {
+            *notice = "Prep changed. Reload this track".into();
+            return false;
+        }
         if commands.push(Command::Prepare(deck, grid)).is_err() {
             *notice = "Audio busy. Try again.".into();
             return false;
         }
         track.prep = Some(prep);
-        let saved = track
-            .record
-            .as_deref()
-            .is_some_and(|path| prep.save(path).is_ok());
+        let saved = current.is_some()
+            && track
+                .record
+                .as_deref()
+                .is_some_and(|path| prep.save(path).is_ok());
+        if saved {
+            track.saved_prep = Some(prep);
+        }
         *notice = if !saved {
             "Save failed. Check folder. Y retry"
         } else if grid.cue == LaunchCue::Incompatible {
@@ -543,20 +568,24 @@ impl Library {
                     .as_deref()
                     .map(|directory| record_path(directory, &bytes));
                 let mut read_notice = String::new();
-                let prep = record.as_deref().and_then(|path| match Prep::read(path) {
-                    Ok(Some(prep)) if prep.engine(rate, samples.len()).is_some() => Some(prep),
-                    Ok(None) => None,
+                let saved_prep = record.as_deref().and_then(|path| match Prep::read(path) {
+                    Ok(prep) => prep,
                     _ => {
                         read_notice = "Saved prep unreadable. Open Prep".into();
                         None
                     }
                 });
+                let prep = saved_prep.filter(|prep| prep.engine(rate, samples.len()).is_some());
+                if prep != saved_prep {
+                    read_notice = "Saved prep unreadable. Open Prep".into();
+                }
                 Ok(Prepared {
                     view: TrackView {
                         name: worker_name,
                         length: samples.len(),
                         wave: LocalWave::new(&samples, rate),
                         prep,
+                        saved_prep,
                         record,
                         read_notice,
                     },
@@ -992,6 +1021,7 @@ mod tests {
                 anchor: anchor as f64 / f64::from(rate),
                 cue: None,
             }),
+            saved_prep: None,
             record: None,
             read_notice: String::new(),
         };
@@ -1147,8 +1177,8 @@ mod tests {
         wav.extend(b"\x04\0\x10\0data");
         wav.extend(length.to_le_bytes());
         wav.resize(44 + length as usize, 0);
-        // Quiet intro, then a kick at Grid Start and another at the chosen bar.
-        for second in [4, 6, 8] {
+        let kick_seconds = [4, 6, 8];
+        for second in kick_seconds {
             let frame = 44 + second * 8_000 * 4;
             wav[frame..frame + 4].copy_from_slice(&[0, 64, 0, 64]);
         }
@@ -1199,6 +1229,8 @@ mod tests {
         assert_eq!(library.positions[0].cursor, 32_000);
         press(&mut library, &mut commands, KeyCode::Char('g'));
         engine.command(receive.pop().unwrap());
+        assert!(install(&mut library, &mut engine, Deck::B, 8_000));
+        press(&mut library, &mut commands, KeyCode::Char('f'));
         library.positions[0].cursor = 48_000;
         press(&mut library, &mut commands, KeyCode::Char('c'));
         engine.command(receive.pop().unwrap());
@@ -1223,6 +1255,14 @@ mod tests {
         assert!(row(4).contains('▄'));
         press(&mut library, &mut commands, KeyCode::Esc);
         assert!(matches!(receive.pop(), Ok(Command::Metronome(None))));
+        press(&mut library, &mut commands, KeyCode::Char(';'));
+        library.positions[1].cursor = 48_000;
+        press(&mut library, &mut commands, KeyCode::Char('c'));
+        assert_eq!(library.notice, "Prep changed. Reload this track");
+        assert!(receive.pop().is_err());
+        press(&mut library, &mut commands, KeyCode::Char('y'));
+        assert_eq!(library.notice, "No unsaved prep changes");
+        assert!(receive.pop().is_err());
         drop(library);
 
         let renamed = folder.join("Renamed.wav");
@@ -1266,7 +1306,17 @@ mod tests {
         engine.render_stereo(rate as usize * 2, |sample| assert_eq!(sample, [0.125; 2]));
         engine.render_stereo(1, |sample| assert_eq!(sample, [0.375; 2]));
         assert_eq!(engine.track_positions()[1].cursor, rate as usize * 8 + 1);
-        assert_eq!(std::fs::read(renamed).unwrap(), wav);
+        let original = std::fs::read(renamed).unwrap();
+        assert_eq!(original.len(), wav.len(), "WAV length changed");
+        assert_eq!(
+            original
+                .iter()
+                .zip(&wav)
+                .enumerate()
+                .find(|(_, (actual, expected))| actual != expected),
+            None,
+            "WAV contents changed (byte offset, actual, expected)"
+        );
 
         let record = record_path(&state, &wav);
         let explicit_zero = Prep {
@@ -1396,6 +1446,7 @@ mod tests {
                 anchor: 0.0,
                 cue: None,
             }),
+            saved_prep: None,
             record: None,
             read_notice: String::new(),
         });

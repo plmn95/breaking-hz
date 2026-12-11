@@ -408,7 +408,9 @@ impl Engine {
                     },
                 ),
                 Command::Prepare(deck, grid) => local.grid(deck, grid),
-                Command::PrepTransport(deck, seek) => local.prep_transport(deck, seek),
+                Command::PrepTransport(deck, seek) => {
+                    local.prep_transport(deck, seek, self.grid.sample_rate)
+                }
                 Command::Metronome(deck) => local.metronome(deck),
                 Command::Fader(deck, step) => step.apply(&mut self.channels[deck as usize].fader),
                 Command::BassEq(deck, step) => {
