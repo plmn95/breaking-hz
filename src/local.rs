@@ -278,6 +278,24 @@ impl RepitchFilter {
 struct Nudge {
     delta: i32,
     frames: u32,
+    mix: u32,
+    fade_frames: u32,
+}
+
+impl Nudge {
+    fn advance(&mut self) {
+        self.mix = if self.delta > 0 {
+            (self.mix + 1).min(self.fade_frames)
+        } else {
+            self.mix.saturating_sub(1)
+        };
+        if self.frames > 0 {
+            self.frames -= 1;
+            if self.frames == 0 {
+                self.delta = 0;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -291,8 +309,8 @@ struct Track {
     bpm_milli: u32,
     matched_bpm: Option<u32>,
     nudge: Nudge,
-    filter_band: usize,
-    nudge_band: usize,
+    filter_band: Option<usize>,
+    nudge_band: Option<usize>,
     first_sample: bool,
 }
 
@@ -318,13 +336,22 @@ impl Track {
     }
 
     fn update_filter(&mut self) {
-        self.filter_band = RepitchFilter::band(self.bpm() as f64 / self.denominator() as f64);
-        self.nudge_band = RepitchFilter::band(self.step() as f64 / self.denominator() as f64);
+        let denominator = self.denominator() as f64;
+        let band = |bpm: u32| {
+            let speed = f64::from(bpm) / denominator;
+            (speed > 1.0).then(|| RepitchFilter::band(speed))
+        };
+        let bpm = self.bpm();
+        self.filter_band = band(bpm);
+        // Keep the speed-up cutoff available while a reversal fades it out.
+        self.nudge_band = band(bpm + bpm / 20);
     }
 
     fn reset_rate(&mut self) {
         self.matched_bpm = None;
         self.nudge = Nudge::default();
+        self.filter_band = None;
+        self.nudge_band = None;
         self.first_sample = false;
     }
 
@@ -364,30 +391,34 @@ impl Track {
         let frame = (position / denominator) as usize;
         let fraction = (position % denominator) as f32 / denominator as f32;
         let step = self.step();
-        let sample = if step > denominator {
-            let band = if self.nudge.frames == 0 {
-                self.filter_band
+        let sample_at = |band| {
+            if let Some(band) = band {
+                filter.sample(&self.samples, frame, fraction, band)
+            } else if fraction == 0.0 {
+                self.samples[frame]
             } else {
-                self.nudge_band
-            };
-            filter.sample(&self.samples, frame, fraction, band)
-        } else if fraction == 0.0 {
-            self.samples[frame]
+                let next = self.samples[(frame + 1).min(self.samples.len() - 1)];
+                std::array::from_fn(|channel| {
+                    let from = self.samples[frame][channel];
+                    from + (next[channel] - from) * fraction
+                })
+            }
+        };
+        let sample = if self.nudge.mix == 0 || self.filter_band == self.nudge_band {
+            sample_at(self.filter_band)
+        } else if self.nudge.mix == self.nudge.fade_frames {
+            sample_at(self.nudge_band)
         } else {
-            let next = self.samples[(frame + 1).min(self.samples.len() - 1)];
+            let mix = self.nudge.mix as f32 / self.nudge.fade_frames as f32;
+            let normal = sample_at(self.filter_band);
+            let nudged = sample_at(self.nudge_band);
             std::array::from_fn(|channel| {
-                let from = self.samples[frame][channel];
-                from + (next[channel] - from) * fraction
+                normal[channel] + (nudged[channel] - normal[channel]) * mix
             })
         };
         self.cursor = (self.cursor + step).min(self.end());
         self.playing = self.cursor < self.end();
-        if self.nudge.frames > 0 {
-            self.nudge.frames -= 1;
-            if self.nudge.frames == 0 {
-                self.nudge.delta = 0;
-            }
-        }
+        self.nudge.advance();
         sample
     }
 }
@@ -576,8 +607,9 @@ impl Transport {
             track.nudge = Nudge {
                 delta: if earlier { delta } else { -delta },
                 frames: (rate / 10).max(1),
+                mix: track.nudge.mix,
+                fade_frames: rate.div_ceil(200),
             };
-            track.update_filter();
             if self
                 .launch
                 .is_some_and(|(incoming, target)| incoming != index && !track.can_reach(target))

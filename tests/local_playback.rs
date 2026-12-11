@@ -238,6 +238,36 @@ const TIMING_RATE: u32 = 12_000;
 const LEFT_CUE: u32 = 3_720;
 const RIGHT_CUE: u32 = 5_160;
 
+#[test]
+fn repitched_launch_renders_the_exact_marked_source_frame() {
+    let mut engine = Engine::local(Grid::new(TIMING_RATE));
+    let mut reference = vec![[0.0; 2]; 1_000];
+    let mut follower = vec![[0.0; 2]; 40_000];
+    assert!(engine.load(Deck::A, &mut reference));
+    assert!(engine.load(Deck::B, &mut follower));
+    engine.command(Command::SetGrid(Deck::A, 100_001, 240));
+    engine.command(Command::SetGrid(Deck::B, 120_000, 113));
+    engine.command(Command::Play(Deck::A));
+    engine.command(Command::Arm(Deck::B));
+    render_buffered(&mut engine, 500, |_| {});
+    fader(&mut engine, Deck::A, Step::Down);
+    render_buffered(&mut engine, 500, |_| {});
+
+    let mut incoming = vec![[0.0; 2]; 1_000];
+    incoming[127..130].copy_from_slice(&[[0.2, 0.4], [0.6, -0.4], [-0.8, 0.8]]);
+    assert!(engine.load(Deck::A, &mut incoming));
+    engine.command(Command::SetGrid(Deck::A, 140_000, 128));
+    fader(&mut engine, Deck::A, Step::Up);
+    engine.command(Command::Arm(Deck::A));
+    let bar = u64::from(TIMING_RATE) * 240_000;
+    let launch = 240 + bar.div_ceil(100_001) as usize;
+    render_buffered(&mut engine, launch - 1_000, |[left, right]| {
+        assert_eq!([left, right], [0.0; 2], "audio before the handoff bar");
+    });
+    close_frames(&render(&mut engine, 1), &[[0.3, -0.2]], 1e-6);
+    assert!(engine.track_positions()[0].source_frame() > 128.9);
+}
+
 fn click_track(bpm: u32, cue: u32, channel: usize) -> Vec<Stereo> {
     let cue = f64::from(cue) * f64::from(SOURCE) / f64::from(TIMING_RATE);
     let beat_frames = f64::from(SOURCE) * 60_000.0 / f64::from(bpm);
@@ -440,6 +470,39 @@ fn repitch_speedup_filters_frequencies_above_output_nyquist() {
     fader(&mut engine, Deck::B, Step::Up);
     render_buffered(&mut engine, 512, |_| {});
     close_frames(&render(&mut engine, 256), &[[0.0, 0.125]; 256], 0.001);
+}
+
+#[test]
+fn nudging_across_unity_fades_the_speedup_filter_in_and_out() {
+    let mut engine = Engine::local(Grid::new(TIMING_RATE));
+    assert!(engine.load(Deck::A, &mut vec![[0.0; 2]; 4_000]));
+    let mut high = (0..4_000)
+        .map(|frame| {
+            let tone = (f64::from(frame) * std::f64::consts::TAU * 0.46).cos() as f32 * 0.5;
+            [tone, 0.0]
+        })
+        .collect();
+    assert!(engine.load(Deck::B, &mut high));
+    engine.command(Command::SetGrid(Deck::A, 120_000, 100));
+    engine.command(Command::SetGrid(Deck::B, 120_000, 100));
+    fader(&mut engine, Deck::B, Step::Up);
+    engine.command(Command::Play(Deck::A));
+    engine.command(Command::Arm(Deck::B));
+    render_buffered(&mut engine, 500, |_| {});
+
+    engine.command(Command::Nudge(Deck::B, true));
+    close_frames(&render(&mut engine, 1), &[[0.25, 0.0]], 1e-6);
+    render_buffered(&mut engine, TIMING_RATE as usize / 10 - 1, |_| {});
+
+    assert_eq!(engine.track_positions()[1].bpm_milli, 120_000);
+    close_frames(&render(&mut engine, 1), &[[0.0, 0.0]], 0.003);
+    render_buffered(&mut engine, 64, |_| {});
+    close_frames(&render(&mut engine, 1), &[[-0.25, 0.0]], 1e-6);
+
+    engine.command(Command::Nudge(Deck::B, false));
+    render_buffered(&mut engine, 100, |_| {});
+    let slower_sample = (1921.0 * std::f64::consts::TAU * 0.46).cos() as f32 * 0.25;
+    close_frames(&render(&mut engine, 1), &[[slower_sample, 0.0]], 1e-6);
 }
 
 #[test]
