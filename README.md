@@ -108,6 +108,7 @@ playhead, Grid Start, Launch Cue, BPM, and metronome state.
 | − / + | Lower / raise the prep deck's fader |
 | G | Set Grid Start at the playhead |
 | T | Enter BPM, optionally followed by Grid Start in seconds |
+| B | Open the detected BPM for review |
 | , / . | Move Grid Start 10 ms earlier / later |
 | [ / ] | Move Grid Start one beat earlier / later |
 | C | Set Launch Cue to the nearest trusted bar |
@@ -116,9 +117,22 @@ playhead, Grid Start, Launch Cue, BPM, and metronome state.
 | Y | Retry saving |
 | ? / Esc | Open Help / leave prep |
 
-Pause to place Grid Start precisely. For a first edit, the view uses 120 BPM
-and frame zero as defaults. Use **T** and enter a value such as `124.5` or
-`124.5 0.35`. Enter applies the edit and Esc closes the input. The metronome
+The loader compares rhythmic pulses across up to six excerpts. Prep shows
+a suggested BPM when the excerpts agree.
+Short tracks, weak pulses or competing tempos can leave BPM undetermined.
+Suggestions cover 60–200 BPM. They never enable sync or change playback.
+When a saved grid has a different tempo, press **B** in Prep to review the
+suggestion. Enter applies it at the saved Grid Start. The Launch Cue stays
+at its saved time. Select it again if the new tempo puts it off the grid.
+
+Pause on a downbeat and press **T** or **G** to create the first grid.
+Accept the prefilled BPM, edit it with Backspace, or type a tempo if the
+field is empty. Enter saves the grid at the position where you opened the
+editor. To specify a different start in seconds, enter both values, for
+example `124.5 0.35`. Esc cancels. Once prepared, **G** moves Grid Start
+and **T** keeps the saved anchor unless you enter a new one.
+
+The metronome
 accents the first beat of each bar and switches off when you leave prep or
 open Help. Use the fader to hear the music with the click. Seek and
 play/pause are blocked during a queued launch, and you cannot seek or

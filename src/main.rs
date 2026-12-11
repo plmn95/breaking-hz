@@ -1,6 +1,7 @@
 mod library;
 mod local_wave;
 mod prep;
+mod tempo;
 mod ui;
 
 use std::error::Error;
