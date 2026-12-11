@@ -88,7 +88,8 @@ cargo run --locked -- "/path/to/music folder"
 
 An explicit folder takes priority over the last folder the browser opened
 successfully. If neither is available, browsing starts in the current
-directory. A notice explains unavailable folders. The browser remembers
+directory. If a saved drive is unavailable, the browser shows a notice and keeps its
+path for the next launch unless you open another folder. The browser remembers
 the absolute path in `last-folder` next to the `prep` directory described
 below. Demo mode leaves this setting alone.
 

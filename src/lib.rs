@@ -171,8 +171,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     drop(stream);
     drop(restore);
-    if let Some(library) = &mut library {
-        library.finish_save();
+    if let Some(library) = &mut library
+        && let Err(error) = library.finish_save()
+    {
+        eprintln!("Could not remember the last music folder ({error})");
     }
     result
 }

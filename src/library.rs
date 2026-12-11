@@ -239,7 +239,9 @@ impl Library {
         if let Some(result) = self.scans.poll() {
             match result {
                 Ok(mut listing) => {
-                    if let Some(path) = self.folder_state.clone() {
+                    if !listing.fallback
+                        && let Some(path) = self.folder_state.clone()
+                    {
                         let folder = listing.folder.clone();
                         self.saves
                             .request(move || folders::remember(&path, &folder));
@@ -265,16 +267,20 @@ impl Library {
         }
     }
 
-    // Give the last accepted folder time to reach disk after audio and the
-    // terminal have shut down. Never wait for an outstanding directory scan.
-    pub fn finish_save(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while self.saves.pending() && Instant::now() < deadline {
-            if self.saves.poll().is_some() {
-                break;
+    // Audio and the terminal are already restored. A disconnected state
+    // volume must not trap the process on exit.
+    pub fn finish_save(&mut self) -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.saves.pending() {
+            if let Some(result) = self.saves.poll() {
+                return result;
+            }
+            if Instant::now() >= deadline {
+                return Err(std::io::ErrorKind::TimedOut.into());
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        Ok(())
     }
 
     pub fn run(
@@ -312,7 +318,13 @@ impl Library {
             if audio.failed.load(Relaxed) {
                 return Err("Audio output stopped. Check the default device and restart.".into());
             }
-            match audio.refused_cues.swap(0, Relaxed) {
+            self.poll_folders();
+            self.poll_load(rate, &mut loads, &mut results);
+            let refused = audio.refused_cues.swap(0, Relaxed);
+            if refused != 0 {
+                self.folder_notice.clear();
+            }
+            match refused {
                 blocked if blocked & 4 != 0 => {
                     self.notice = "Wait for the armed deck to start".into()
                 }
@@ -321,10 +333,9 @@ impl Library {
                 3 => self.notice = "Lower A/B faders before cue".into(),
                 _ => {}
             }
-            self.poll_folders();
-            self.poll_load(rate, &mut loads, &mut results);
             if let Some(message) = TransportNotice::message(audio.transport_notice.swap(0, Relaxed))
             {
+                self.folder_notice.clear();
                 self.notice = message.into();
             }
             audio.snapshot.load(Acquire);
@@ -714,6 +725,7 @@ impl Library {
         }) else {
             return false;
         };
+        self.folder_notice.clear();
         let command = match action {
             Action::Volume(step) => Command::Fader(deck, step),
             Action::LowEq(step) => Command::BassEq(deck, step),
@@ -1916,6 +1928,67 @@ mod tests {
             library.poll_folders();
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn cue_in_browser_replaces_folder_warning() {
+        let mut library = Library::new(None);
+        let (mut commands, mut receive) = RingBuffer::new(1);
+        library.folder_notice = "Cannot open folder".into();
+        library.key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            48000,
+            &mut commands,
+        );
+        assert!(matches!(receive.pop(), Ok(Command::Cue(Deck::A))));
+        assert!(library.folder_notice.is_empty());
+    }
+
+    #[test]
+    fn quitting_flushes_latest_folder_after_slow_previous_write() {
+        let root = sandbox("flush");
+        let file = root.0.join("last-folder");
+        let mut library = Library::new(None);
+        let old = file.clone();
+        library.saves.request(move || {
+            std::thread::sleep(Duration::from_millis(1100));
+            folders::remember(&old, std::path::Path::new("/old"))
+        });
+        library.poll_folders();
+        let latest = file.clone();
+        library
+            .saves
+            .request(move || folders::remember(&latest, std::path::Path::new("/latest")));
+        library.finish_save().unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"/latest");
+    }
+
+    #[test]
+    fn unavailable_music_drive_is_remembered_until_user_navigates() {
+        let root = sandbox("reconnect");
+        let file = root.0.join("state/last-folder");
+        let drive = root.0.join("music drive");
+        folders::remember(&file, &drive).unwrap();
+        let fallback = folders::initial(None, Some(&file), &root.0).unwrap();
+        let mut library = Library::new(None);
+        library.folder_state = Some(file.clone());
+        library.scans.request(move || Ok(fallback));
+        settle(&mut library);
+        assert_eq!(library.folder.as_ref(), Some(&root.0));
+        std::fs::create_dir(&drive).unwrap();
+        assert_eq!(
+            folders::initial(None, Some(&file), &root.0).unwrap().folder,
+            drive
+        );
+        let other = root.0.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let next = other.clone();
+        library.scans.request(move || folders::scan(next));
+        settle(&mut library);
+        assert_eq!(
+            folders::initial(None, Some(&file), &root.0).unwrap().folder,
+            other
+        );
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub struct Listing {
     pub folder: PathBuf,
     pub entries: Vec<Entry>,
     pub warning: &'static str,
+    pub fallback: bool,
 }
 
 pub fn scan(folder: PathBuf) -> io::Result<Listing> {
@@ -66,6 +67,7 @@ pub fn scan(folder: PathBuf) -> io::Result<Listing> {
         folder,
         entries,
         warning: "",
+        fallback: false,
     })
 }
 
@@ -101,6 +103,7 @@ pub fn initial(explicit: Option<PathBuf>, state: Option<&Path>, cwd: &Path) -> i
         warning = "Current folder unavailable";
         scan("/".into())
     })?;
+    listing.fallback = !warning.is_empty();
     listing.warning = warning;
     Ok(listing)
 }
