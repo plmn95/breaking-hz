@@ -45,12 +45,18 @@ fn window(samples: &[Stereo], rate: usize) -> Option<f32> {
     }
     let mut onset: Vec<_> = levels.windows(4).map(|w| (w[3] - w[0]).max(0.0)).collect();
     let peak = onset.iter().copied().fold(0.0, f32::max);
-    if peak < 0.0005 {
+    let loudest = levels.iter().copied().fold(0.0, f32::max);
+    if peak < 0.0005_f32.max(loudest * 0.015) {
         return None;
     }
     // Suppress background fluctuations and limit the influence of isolated hits.
     for x in &mut onset {
         *x = (*x / peak - 0.08).clamp(0.0, 0.6);
+    }
+    let first_attack = onset.iter().position(|&x| x >= 0.18)?;
+    let last_attack = onset.iter().rposition(|&x| x >= 0.18)?;
+    if last_attack - first_attack < onset.len() / 2 {
+        return None;
     }
     let power: f32 = onset.iter().map(|x| x * x).sum();
     let baseline = onset.iter().sum::<f32>().powi(2) / onset.len() as f32;
@@ -91,6 +97,20 @@ fn window(samples: &[Stereo], rate: usize) -> Option<f32> {
     }
     if best < 0.22 || at(period) < 0.2 || period < 60.0 {
         return None;
+    }
+    let slower = 2.0 * period;
+    let pulse_support = |lag| (-2..=2).map(|offset| at(lag + offset as f32)).sum::<f32>();
+    if slower <= 200.0
+        && score(slower) > 0.97 * best
+        && pulse_support(slower) > 1.06 * pulse_support(period)
+    {
+        return None;
+    }
+    // For slow candidates, prefer the dance pulse only when the intervening
+    // beats also carry sustained evidence.
+    let faster = period / 2.0;
+    if period > 150.0 && at(faster) >= 0.2 && score(faster) >= 0.72 * best {
+        period = faster;
     }
     for p in periods {
         // Repetitions at integer multiples are expected for a regular
@@ -176,6 +196,91 @@ mod tests {
             let mut audio = rhythm(8000, 12, 150.0);
             audio.extend(rhythm(8000, 12, other));
             assert_eq!(estimate(&audio, 8000), None);
+        }
+    }
+
+    #[test]
+    fn a_sustained_tone_does_not_count_as_rhythm() {
+        let rate = 48_000;
+        let tone: Vec<_> = (0..rate * 12)
+            .map(|frame| {
+                let phase = std::f64::consts::TAU * 101.25 * frame as f64 / f64::from(rate);
+                let sample = (26214.0 * phase.sin()).round() as f32 / 32768.0;
+                [sample; 2]
+            })
+            .collect();
+        assert_eq!(estimate(&tone, rate), None);
+    }
+
+    #[test]
+    fn a_short_pulse_crossing_two_excerpts_is_insufficient() {
+        let rate = 48_000;
+        let mut audio = vec![[0.0; 2]; rate * 36];
+        for frame in (180_000..=396_000).step_by(rate / 2) {
+            audio[frame][0] = 26214.0 / 32768.0;
+        }
+        assert_eq!(estimate(&audio, rate as u32), None);
+    }
+
+    #[test]
+    fn near_equal_octave_candidates_can_require_manual_entry() {
+        let rate = 8_000;
+        let mut excerpt = vec![[0.0; 2]; rate * 6];
+        for (i, frame) in (400..excerpt.len()).step_by(3200).enumerate() {
+            let amplitude = if i.is_multiple_of(2) {
+                29_490.0
+            } else {
+                12_681.0
+            };
+            excerpt[frame] = [amplitude / 32768.0; 2];
+        }
+        let audio: Vec<_> = excerpt.iter().chain(&excerpt).copied().collect();
+        assert_eq!(estimate(&audio, rate as u32), None);
+    }
+
+    #[test]
+    fn fractional_click_positions_do_not_create_false_octave_ambiguity() {
+        let bpm = 137.13;
+        for rate in [44_100, 48_000] {
+            let mut audio = vec![[0.0; 2]; (12 * rate) as usize];
+            let period = f64::from(rate) * 60.0 / bpm;
+            let length = audio.len();
+            for frame in (0..100)
+                .map(|beat| 400 + (f64::from(beat) * period).round() as usize)
+                .take_while(|&frame| frame < length)
+            {
+                audio[frame] = [0.8; 2];
+            }
+            let result = estimate(&audio, rate);
+            assert!(
+                result.is_some_and(|v| v.abs_diff(137_130) <= 300),
+                "{rate} Hz: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_intervening_kick_can_identify_the_faster_dance_pulse() {
+        let rate = 8_000;
+        for (bpm, weak_kick) in [(125.35, 0.30), (70.0, 0.80)] {
+            let audio: Vec<_> = (0..rate * 36)
+                .map(|frame| {
+                    let beat = frame as f64 * bpm / (f64::from(rate) * 60.0);
+                    let time = beat.fract() * 60.0 / bpm;
+                    let gain = if (beat as usize).is_multiple_of(2) {
+                        0.8
+                    } else {
+                        weak_kick
+                    };
+                    let kick = (std::f64::consts::TAU * 82.0 * time).sin() * (-32.0 * time).exp();
+                    [(gain * kick) as f32; 2]
+                })
+                .collect();
+            let result = estimate(&audio, rate);
+            assert!(
+                result.is_some_and(|v| (v as f64 - bpm * 1000.0).abs() <= 300.0),
+                "{bpm}: {result:?}"
+            );
         }
     }
 }
