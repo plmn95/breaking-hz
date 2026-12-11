@@ -26,6 +26,7 @@ struct AudioState {
     snapshot: AtomicU64,
     channels: AtomicU64,
     tracks: [AtomicU64; 2],
+    refused_cues: AtomicU64,
     failed: AtomicBool,
     stop: AtomicBool,
     drain_micros: AtomicU64,
@@ -33,6 +34,7 @@ struct AudioState {
 
 struct LoadResult {
     accepted: bool,
+    armed: bool,
     buffer: Vec<Stereo>,
 }
 
@@ -165,15 +167,35 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 let Ok(command) = inputs.commands.pop() else {
                     break;
                 };
-                engine.command(command);
+                if let Command::Cue(deck) = command {
+                    if !engine.cue(deck) {
+                        let index = deck as usize;
+                        let reason = if engine.track_positions()[1 - index].armed {
+                            4
+                        } else {
+                            1 << index
+                        };
+                        state.refused_cues.fetch_or(reason, Relaxed);
+                    }
+                } else {
+                    engine.command(command);
+                }
             }
 
             // Reserve the return slot before taking ownership of either buffer.
             let load_result = if let Ok(slot) = inputs.results.write_chunk_uninit(1)
                 && let Ok((deck, mut buffer)) = inputs.loads.pop()
             {
+                let armed = engine.track_positions()[deck as usize].armed;
                 let accepted = engine.load(deck, &mut buffer);
-                Some((slot, LoadResult { accepted, buffer }))
+                Some((
+                    slot,
+                    LoadResult {
+                        accepted,
+                        armed,
+                        buffer,
+                    },
+                ))
             } else {
                 None
             };

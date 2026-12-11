@@ -73,19 +73,22 @@ Tracks play to the end and then stop.
 | Key | Action |
 | --- | --- |
 | Tab | Open or close the browser |
-| / | Edit the filename search with the browser open |
+| / | Search WAV filenames |
 | Enter / Esc | Return from search to results |
 | ↑ / ↓ | Select a result |
 | 1 / 2 | Load the selection into A / B from results |
 | A / J | Play A / B |
 | S / K | Stop and return A / B to its cue |
 | D / L | Arm A / B to start at its cue on the other deck's next four-beat bar |
-| G / H | Edit the BPM and cue for A / B |
-| Z/X, C/V | Adjust A's volume and low EQ |
+| F / ; | Edit the BPM and cue for A / B |
+| Q/W, E/R | Adjust A's volume and low EQ |
 | U/I, O/P | Adjust B's volume and low EQ |
-| Q / Esc / Ctrl+C | Quit from playback or results |
+| ? | Open help from playback or results |
+| Ctrl+C | Fade out and quit |
 
-While editing search, letters, digits and spaces are entered as text.
+In help, use ↑ / ↓ to scroll and Esc or ? to return. Playback and armed
+launches continue while help is open. Esc returns from results to the mixer.
+Search and grid entry accept spaces, digits and punctuation, including ?.
 For a grid, enter BPM followed by the first downbeat's offset in seconds,
 for example `120 0.35`. Press Enter to save or Esc to leave the editor. The
 first downbeat doubles as the cue and defaults to frame zero. Loading leaves
@@ -99,19 +102,22 @@ of look-ahead. After you set a grid, `│` marks a beat and `┃` marks a
 bar start. At 14 rows or more, each deck also shows a full-track overview
 of average short-window peaks with its current position highlighted.
 
-The first successful load sets that deck's fader to 100. Later loads start
-at zero. A playing deck can be replaced once its fader has fully faded to
-zero. An unreadable or unsupported WAV leaves its assigned deck untouched.
+The first successful load in a session sets its fader to 100. Later loads
+start at zero. Lower a playing deck's fader to zero and let the fade finish
+before cueing or replacing it. Cue an armed deck with its fader muted to
+cancel the launch before replacing it. If the audio engine refuses a load,
+the browser returns to the same selection. An unreadable or unsupported WAV
+leaves its assigned deck untouched.
 
 ### Rehearse a three-track handoff
 
 1. Load a WAV into A with **1** and another into B with **2**. Set their
-   grids with **G** and **H**. Start A, arm B with **L**, and bring B up
+   grids with **F** and **;**. Start A, arm B with **L**, and bring B up
    with **I** once it starts on A's bar.
-2. While both play, search for the third WAV. Fade A down with **Z** until
+2. While both play, search for the third WAV. Fade A down with **Q** until
    it reaches zero, then load the selected WAV onto A with **1**.
-3. Set C's grid and cue on A with **G**, arm A with **D**, and bring A up
-   with **X**. C starts on B's next bar. Use short overlaps when the
+3. Set C's grid and cue on A with **F**, arm A with **D**, and bring A up
+   with **W**. C starts on B's next bar. Use short overlaps when the
    tracks have different tempos.
 
 ## Verify

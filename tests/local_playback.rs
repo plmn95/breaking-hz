@@ -77,6 +77,11 @@ fn three_tracks_blend_with_uninterrupted_outgoing_audio() {
     engine.command(Command::Play(Deck::A));
     engine.command(Command::Arm(Deck::B));
     assert!(engine.track_positions()[1].armed);
+    assert!(!engine.load(Deck::B, &mut c), "armed B must keep its track");
+    assert!(engine.track_positions()[1].armed);
+    engine.command(Command::Cue(Deck::B));
+    assert!(!engine.track_positions()[1].armed);
+    engine.command(Command::Arm(Deck::B));
     let a_bar = DEVICE as usize * 2;
     engine.render_stereo(a_bar - 7, |_| {});
     let crossing = render(&mut engine, 11);
@@ -130,8 +135,18 @@ fn three_tracks_blend_with_uninterrupted_outgoing_audio() {
     assert_eq!(engine.track_positions()[1].cursor, b_bar + 1);
 
     engine.command(Command::Cue(Deck::A));
+    assert_eq!(engine.track_positions()[0].cursor, 74);
+    assert!(engine.track_positions()[0].playing);
+    assert_eq!(
+        render(&mut engine, 1)[0],
+        [b_only[b_bar + 1][0] - 0.0625, b_only[b_bar + 1][1] + 0.125]
+    );
+    fader(&mut engine, Deck::A, Step::Down);
+    engine.render_stereo(1200, |_| {});
+    engine.command(Command::Cue(Deck::A));
     assert_eq!(engine.track_positions()[0].cursor, 73);
-    assert_eq!(render(&mut engine, 3), b_only[b_bar + 1..b_bar + 4]);
+    let cursor = engine.track_positions()[1].cursor;
+    assert_eq!(render(&mut engine, 3), b_only[cursor..cursor + 3]);
     engine.command(Command::Stop);
     let fade = render(&mut engine, 200);
     assert!(fade[0][1].abs() < b_only[b_bar][1].abs());
@@ -168,4 +183,24 @@ fn loading_waits_for_an_open_decks_eq_tail_to_decay() {
     assert!(!engine.load(Deck::A, &mut b));
     engine.render_stereo(1000, |_| {});
     assert!(engine.load(Deck::A, &mut b));
+}
+
+#[test]
+fn cue_cannot_stop_a_muted_deck_that_drives_a_pending_launch() {
+    let grid = Grid::new(DEVICE);
+    let mut engine = Engine::local(grid);
+    assert!(engine.load(Deck::A, &mut vec![[0.25; 2]; grid.bar() * 2]));
+    assert!(engine.load(Deck::B, &mut vec![[0.5; 2]; grid.bar()]));
+    engine.command(Command::SetGrid(Deck::A, 120_000, 0));
+    engine.command(Command::Play(Deck::A));
+    fader(&mut engine, Deck::A, Step::Down);
+    engine.render_stereo(1200, |_| {});
+    assert!(!engine.channel_status()[0].fader_open);
+    engine.command(Command::Arm(Deck::B));
+    assert!(!engine.cue(Deck::A));
+    assert!(engine.track_positions()[0].playing);
+    assert!(engine.track_positions()[1].armed);
+    engine.render_stereo(grid.bar() - 1199, |_| {});
+    assert!(engine.track_positions()[1].playing);
+    assert!(engine.cue(Deck::A));
 }

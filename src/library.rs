@@ -4,19 +4,53 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use breaking_hz::engine::{ChannelStatus, Command, Deck};
+use breaking_hz::engine::{ChannelStatus, Command, Deck, Step};
 use breaking_hz::local::{BeatGrid, Stereo, TrackPosition, read_wav};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use rtrb::{Consumer, Producer};
 
 use crate::local_wave::LocalWave;
-use crate::ui::{mixer_command, mixer_line};
+use crate::ui::mixer_line;
 use crate::{AudioState, LoadResult};
+
+#[derive(Clone, Copy)]
+enum Action {
+    Volume(Step),
+    LowEq(Step),
+    Play,
+    Cue,
+    Arm,
+    Grid,
+}
+
+// Each row supplies the keys for both decks in dispatch and on screen.
+const BINDINGS: [(Action, &str, [char; 2]); 8] = [
+    (Action::Volume(Step::Down), "Volume down", ['Q', 'U']),
+    (Action::Volume(Step::Up), "Volume up", ['W', 'I']),
+    (Action::LowEq(Step::Down), "Low EQ down", ['E', 'O']),
+    (Action::LowEq(Step::Up), "Low EQ up", ['R', 'P']),
+    (Action::Play, "Play", ['A', 'J']),
+    (Action::Cue, "Cue", ['S', 'K']),
+    (Action::Arm, "Arm", ['D', 'L']),
+    (Action::Grid, "Grid", ['F', ';']),
+];
+
+fn mixer_keys(index: usize, down: usize, up: usize) -> String {
+    format!("{}/{}", BINDINGS[down].2[index], BINDINGS[up].2[index])
+}
+
+fn transport_keys(index: usize) -> String {
+    BINDINGS[4..]
+        .iter()
+        .map(|(_, label, keys)| format!("{} {label}", keys[index]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 struct Entry {
     path: PathBuf,
@@ -51,7 +85,7 @@ enum Focus {
     Playback,
     Results,
     Search,
-    Grid(Deck, String),
+    Grid(Deck, String, bool),
 }
 
 pub struct Library {
@@ -62,6 +96,7 @@ pub struct Library {
     focus: Focus,
     tracks: [Option<TrackView>; 2],
     loading: Option<Loading>,
+    help_scroll: Option<u16>,
     notice: String,
 }
 
@@ -93,6 +128,7 @@ impl Library {
             focus: Focus::Results,
             tracks: [None, None],
             loading: None,
+            help_scroll: None,
             notice: String::new(),
         })
     }
@@ -109,6 +145,15 @@ impl Library {
         loop {
             if audio.failed.load(Relaxed) {
                 return Err("Audio output stopped. Check the default device and restart.".into());
+            }
+            match audio.refused_cues.swap(0, Relaxed) {
+                blocked if blocked & 4 != 0 => {
+                    self.notice = "Wait for the armed deck to start".into()
+                }
+                1 => self.notice = Self::cue_notice(Deck::A),
+                2 => self.notice = Self::cue_notice(Deck::B),
+                3 => self.notice = "Lower A/B faders before cue".into(),
+                _ => {}
             }
             self.poll_load(&mut loads, &mut results);
             audio.snapshot.load(Acquire);
@@ -134,18 +179,46 @@ impl Library {
         {
             return true;
         }
-        if key.code == KeyCode::Tab {
-            self.focus = if matches!(self.focus, Focus::Results | Focus::Search) {
-                Focus::Playback
-            } else {
-                Focus::Results
-            };
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return false;
+        }
+        if let Some(scroll) = &mut self.help_scroll {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') => self.help_scroll = None,
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                _ => {}
+            }
+            return false;
+        }
+        if matches!(self.focus, Focus::Playback | Focus::Results) {
+            match key.code {
+                KeyCode::Char('?') => {
+                    self.help_scroll = Some(0);
+                    return false;
+                }
+                KeyCode::Tab => {
+                    self.focus = if matches!(self.focus, Focus::Results) {
+                        Focus::Playback
+                    } else {
+                        Focus::Results
+                    };
+                    return false;
+                }
+                KeyCode::Esc => {
+                    self.focus = Focus::Playback;
+                    return false;
+                }
+                _ => {}
+            }
         }
         match &mut self.focus {
             Focus::Search => {
                 match key.code {
-                    KeyCode::Enter | KeyCode::Esc | KeyCode::Up | KeyCode::Down => {
+                    KeyCode::Enter | KeyCode::Esc => {
                         self.focus = Focus::Results;
                         return false;
                     }
@@ -165,9 +238,17 @@ impl Library {
                 self.selected = 0;
                 return false;
             }
-            Focus::Grid(deck, value) => {
+            Focus::Grid(deck, value, from_results) => {
+                let back = if *from_results {
+                    Focus::Results
+                } else {
+                    Focus::Playback
+                };
                 match key.code {
-                    KeyCode::Esc => self.focus = Focus::Playback,
+                    KeyCode::Esc => {
+                        self.focus = back;
+                        self.notice.clear();
+                    }
                     KeyCode::Backspace => {
                         value.pop();
                     }
@@ -180,14 +261,13 @@ impl Library {
                         if let Some((bpm, frame)) = parse_grid(value, rate, track.length) {
                             if commands.push(Command::SetGrid(deck, bpm, frame)).is_ok() {
                                 track.grid = Some((bpm, frame));
-                                self.focus = Focus::Playback;
+                                self.focus = back;
                                 self.notice.clear();
                             } else {
                                 self.notice = "Tap dropped. Try again.".into();
                             }
                         } else {
-                            self.notice =
-                                "Use BPM 20–400 and downbeat seconds within track.".into();
+                            self.notice = "BPM 20–400; cue within track".into();
                         }
                     }
                     _ => {}
@@ -226,22 +306,25 @@ impl Library {
             }
         }
 
-        let KeyCode::Char(c) = key.code else {
-            return key.code == KeyCode::Esc;
+        let KeyCode::Char(character) = key.code else {
+            return false;
         };
-        let code = c.to_ascii_lowercase();
-        let command = match code {
-            'q' => return true,
-            'a' => Command::Play(Deck::A),
-            's' => Command::Cue(Deck::A),
-            'd' => Command::Arm(Deck::A),
-            'j' => Command::Play(Deck::B),
-            'k' => Command::Cue(Deck::B),
-            'l' => Command::Arm(Deck::B),
-            'g' | 'h' => {
-                let deck = if code == 'g' { Deck::A } else { Deck::B };
+        let Some((action, deck)) = BINDINGS.iter().find_map(|&(action, _, keys)| {
+            keys.iter()
+                .position(|&key| key == character.to_ascii_uppercase())
+                .map(|index| (action, [Deck::A, Deck::B][index]))
+        }) else {
+            return false;
+        };
+        let command = match action {
+            Action::Volume(step) => Command::Fader(deck, step),
+            Action::LowEq(step) => Command::BassEq(deck, step),
+            Action::Play => Command::Play(deck),
+            Action::Cue => Command::Cue(deck),
+            Action::Arm => Command::Arm(deck),
+            Action::Grid => {
                 if self.loading.as_ref().is_some_and(|load| load.deck == deck) {
-                    self.notice = "Wait for the deck to finish loading.".into();
+                    self.notice = format!("{} is loading. Try again shortly", deck_name(deck));
                 } else if let Some(track) = &self.tracks[deck as usize] {
                     let value = track.grid.map_or_else(String::new, |(bpm, frame)| {
                         format!(
@@ -250,20 +333,22 @@ impl Library {
                             frame as f64 / f64::from(rate)
                         )
                     });
-                    self.focus = Focus::Grid(deck, value);
+                    self.focus = Focus::Grid(deck, value, matches!(self.focus, Focus::Results));
                     self.notice.clear();
+                } else {
+                    self.notice = format!("Load a WAV onto {} first", deck_name(deck));
                 }
                 return false;
             }
-            _ => match mixer_command(KeyCode::Char(code)) {
-                Some(command) => command,
-                None => return false,
-            },
         };
         if commands.push(command).is_err() {
             self.notice = "Tap dropped. Try again.".into();
         }
         false
+    }
+
+    fn cue_notice(deck: Deck) -> String {
+        format!("Lower {} fader to 0 before cue", deck_name(deck))
     }
 
     fn begin_load(&mut self, deck: Deck, rate: u32) {
@@ -291,11 +376,12 @@ impl Library {
             });
             let _ = sender.send(prepared);
         });
-        if let Err(error) = worker {
-            self.notice = format!("{} load failed: {error}", deck_name(deck));
+        if worker.is_err() {
+            self.notice = format!("{} load failed: WAV reader", deck_name(deck));
             return;
         }
         self.notice.clear();
+        self.focus = Focus::Playback;
         self.loading = Some(Loading {
             deck,
             name,
@@ -333,10 +419,18 @@ impl Library {
                     drop(result.buffer);
                     if result.accepted {
                         self.tracks[load.deck as usize] = Some(view);
-                        self.notice.clear();
+                        self.notice = format!("{} loaded {}", deck_name(load.deck), load.name);
                         return;
                     }
-                    "Deck is on air. Fade it to zero first.".into()
+                    if matches!(self.focus, Focus::Playback) && self.help_scroll.is_none() {
+                        self.focus = Focus::Results;
+                    }
+                    self.notice = if result.armed {
+                        format!("{} armed. Mute, cue, then load", deck_name(load.deck))
+                    } else {
+                        format!("Lower {} fader to 0 to load", deck_name(load.deck))
+                    };
+                    return;
                 }
                 Err(_) => {
                     load.stage = LoadStage::Installing(view);
@@ -348,16 +442,77 @@ impl Library {
         self.notice = format!("{} load failed: {failure}", deck_name(load.deck));
     }
 
+    fn draw_help(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        let [header, body] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(area);
+        frame.render_widget(
+            Paragraph::new("Help  ↑↓ Scroll  Esc / ? Back\nCtrl+C Quit"),
+            header,
+        );
+
+        let mut lines = [
+            "Load a track",
+            "Esc closes this help screen.",
+            "Tab opens the track list.",
+            "↑↓ highlights a track.",
+            "1 loads Deck A. 2 loads Deck B.",
+            "/ searches. Enter shows matches.",
+            "",
+            "Mixer keys        Deck A Deck B",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        lines.extend(
+            BINDINGS
+                .iter()
+                .map(|(_, action, [a, b])| format!("{action:<20}{a}      {b}")),
+        );
+        let a_arm = BINDINGS[6].2[0];
+        let b_arm = BINDINGS[6].2[1];
+        let a_grid = BINDINGS[7].2[0];
+        let b_grid = BINDINGS[7].2[1];
+        lines.extend([
+            String::new(),
+            "Launch on the next bar".into(),
+            "Play the outgoing deck with a grid.".into(),
+            format!("Press {b_arm} for B or {a_arm} for A."),
+            "Raise its fader after launch.".into(),
+            String::new(),
+            "Set a grid and cue".into(),
+            format!("{a_grid} edits A. {b_grid} edits B."),
+            "Type BPM and seconds: 120 0.35".into(),
+            "Enter saves. Esc goes back.".into(),
+            String::new(),
+            "Recover a blocked load".into(),
+            "Lower its fader to zero and wait".into(),
+            "for the fade. Cue cancels an arm.".into(),
+            "Retry from the same WAV result.".into(),
+        ]);
+        if body.width < 36 {
+            frame.render_widget(Paragraph::new("Resize for help. Esc Back"), body);
+            return;
+        }
+        let max = lines.len().saturating_sub(usize::from(body.height)) as u16;
+        let scroll = self.help_scroll.as_mut().expect("help is open");
+        *scroll = (*scroll).min(max);
+        frame.render_widget(Paragraph::new(lines.join("\n")).scroll((*scroll, 0)), body);
+    }
+
     fn draw(
-        &self,
+        &mut self,
         frame: &mut Frame,
         rate: u32,
         positions: [TrackPosition; 2],
         channels: [ChannelStatus; 2],
     ) {
+        if self.help_scroll.is_some() {
+            self.draw_help(frame);
+            return;
+        }
         let area = frame.area();
         if area.height < 12 || area.width < 36 {
-            frame.render_widget(Paragraph::new("Resize to 36 × 12. Q Quit"), area);
+            frame.render_widget(Paragraph::new("Resize to 36 × 12. Ctrl+C Quit"), area);
             return;
         }
 
@@ -368,38 +523,47 @@ impl Library {
             Constraint::Length(3),
             Constraint::Length(deck_height),
             Constraint::Length(deck_height),
-            Constraint::Min(u16::from(browse)),
+            Constraint::Min(1),
         ])
         .areas(area);
-        let hint = match &self.focus {
-            Focus::Search => format!("Search > {}  (Enter: results)", self.query),
-            Focus::Grid(deck, value) => format!("{} BPM seconds > {value}", deck_name(*deck)),
-            Focus::Results => "Tab Close / Find ↑↓ 1 A 2 B Q Quit".into(),
-            Focus::Playback => "Tab Browse / Find · Q Quit".into(),
-        };
         let notice = self.loading.as_ref().map_or_else(
             || self.notice.clone(),
             |load| format!("{} loading {}", deck_name(load.deck), load.name),
         );
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(hint),
-                Line::from("A: A Play S Cue D Arm G Grid"),
-                Line::from(if browse && footer.height == 1 && !notice.is_empty() {
-                    notice.as_str()
+        let hints = match &self.focus {
+            Focus::Search => [
+                input_line("Search > ", &self.query, area.width),
+                "Enter/Esc Results · Ctrl+C Quit".into(),
+                notice.clone(),
+            ],
+            Focus::Grid(deck, value, _) => [
+                input_line(
+                    &format!("{} BPM seconds > ", deck_name(*deck)),
+                    value,
+                    area.width,
+                ),
+                "Enter Save Esc Back · Ctrl+C Quit".into(),
+                notice.clone(),
+            ],
+            Focus::Results => [
+                "↑↓ Pick track  1 Load A  2 Load B".into(),
+                "/ Search  Esc Back  ? Help".into(),
+                if notice.is_empty() {
+                    format!("Find > {}", self.query)
                 } else {
-                    "B: J Play K Cue L Arm H Grid"
-                }),
-            ]),
-            header,
-        );
+                    notice.clone()
+                },
+            ],
+            Focus::Playback => [
+                "Tab Tracks / Find ? Help ^C Quit".into(),
+                format!("A  {}", transport_keys(0)),
+                format!("B  {}", transport_keys(1)),
+            ],
+        };
+        frame.render_widget(Paragraph::new(hints.map(Line::from).to_vec()), header);
 
         for (index, deck_area) in [a, b].into_iter().enumerate() {
-            let (label, color, volume, eq) = if index == 0 {
-                ("A", Color::Cyan, "Z/X", "C/V")
-            } else {
-                ("B", Color::Magenta, "U/I", "O/P")
-            };
+            let (label, color) = [("A", Color::Cyan), ("B", Color::Magenta)][index];
             let position = positions[index];
             let mut lines = Vec::new();
             if let Some(track) = &self.tracks[index] {
@@ -444,7 +608,12 @@ impl Library {
                 lines.push(Line::from(format!("{label} Empty")));
                 lines.resize(usize::from(deck_height - 1), Line::default());
             }
-            lines.push(mixer_line(channels[index], volume, eq, color));
+            lines.push(mixer_line(
+                channels[index],
+                &mixer_keys(index, 0, 1),
+                &mixer_keys(index, 2, 3),
+                color,
+            ));
             frame.render_widget(Paragraph::new(lines), deck_area);
         }
 
@@ -453,13 +622,7 @@ impl Library {
                 frame.render_widget(Paragraph::new(notice), footer);
             }
         } else {
-            let mut results = footer;
-            if !notice.is_empty() && results.height > 1 {
-                let [status, list] =
-                    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(results);
-                frame.render_widget(Paragraph::new(notice), status);
-                results = list;
-            }
+            let results = footer;
             let block = Block::bordered().title(format!(" WAVs ({}) ", self.matches.len()));
             let inner = block.inner(results);
             if results.height < 3 {
@@ -494,6 +657,18 @@ impl Library {
             frame.render_widget(Paragraph::new(lines), inner);
         }
     }
+}
+
+fn input_line(label: &str, value: &str, width: u16) -> String {
+    let mut available = usize::from(width).saturating_sub(label.len());
+    for (offset, character) in value.char_indices().rev() {
+        let glyph_width = Span::raw(character.encode_utf8(&mut [0; 4]) as &str).width();
+        if glyph_width > available {
+            return format!("{label}{}", &value[offset + character.len_utf8()..]);
+        }
+        available -= glyph_width;
+    }
+    format!("{label}{value}")
 }
 
 fn deck_name(deck: Deck) -> &'static str {
@@ -549,10 +724,11 @@ mod tests {
             selected: 0,
             focus: Focus::Playback,
             loading: None,
+            help_scroll: None,
             notice: String::new(),
         };
         let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
-        let mut display = |library: &Library, width, height, cursor, playing| {
+        let mut display = |library: &mut Library, width, height, cursor, playing| {
             terminal.backend_mut().resize(width, height);
             terminal
                 .draw(|frame| {
@@ -595,10 +771,10 @@ mod tests {
             );
         };
 
-        let cue = display(&library, 36, 12, downbeat, false);
+        let cue = display(&mut library, 36, 12, downbeat, false);
         assert!(row(&cue, 3).contains("A Loaded"));
         assert!(row(&cue, 7).contains("B Loaded"));
-        assert!(row(&cue, 6).contains("Vol Z/X"));
+        assert!(row(&cue, 6).contains("Vol Q/W"));
         assert!(row(&cue, 10).contains("Vol U/I"));
         assert_eq!(row(&cue, 9), " ".repeat(36));
         assert_eq!(cue[(9, 4)].symbol(), "▁");
@@ -609,7 +785,8 @@ mod tests {
         library.tracks[1].as_mut().unwrap().grid = Some((180_000, downbeat));
         library.focus = Focus::Results;
         let cursor = downbeat + 4_000;
-        let playing = display(&library, 36, 12, cursor, true);
+        let playing = display(&mut library, 36, 12, cursor, true);
+        assert!(row(&playing, 0).contains("1 Load A  2 Load B"));
         assert!(row(&playing, 11).starts_with("> Bass.wav"));
         assert_eq!(playing[(9, 4)].symbol(), "█");
         assert_eq!(row(&playing, 4), row(&playing, 8));
@@ -618,14 +795,21 @@ mod tests {
 
         library.focus = Focus::Search;
         library.notice = "B load failed: Invalid WAV".into();
-        let searching = display(&library, 36, 12, cursor, true);
+        let searching = display(&mut library, 36, 12, cursor, true);
         assert!(row(&searching, 0).contains("Search >"));
         assert!(row(&searching, 2).contains("B load failed: Invalid WAV"));
         assert!(row(&searching, 11).starts_with("> Bass.wav"));
         library.focus = Focus::Results;
         library.notice.clear();
 
-        let wide = display(&library, 64, 16, cursor, true);
+        library.focus = Focus::Playback;
+        library.notice = "B load failed: Invalid WAV".into();
+        let footer_at_fourteen = display(&mut library, 36, 14, cursor, true);
+        assert!(row(&footer_at_fourteen, 13).contains("B load failed: Invalid WAV"));
+        library.focus = Focus::Results;
+        library.notice.clear();
+
+        let wide = display(&mut library, 64, 16, cursor, true);
         check_grid(&wide, 5, 123_456, cursor);
         check_grid(&wide, 10, 180_000, cursor);
         assert_eq!(wide[(16, 4)].symbol(), "█");
@@ -633,7 +817,7 @@ mod tests {
         assert_eq!(wide[(16, 6)].symbol(), "█");
         assert!(wide[(6, 6)].modifier.contains(Modifier::REVERSED));
 
-        let end = display(&library, 36, 12, samples.len(), false);
+        let end = display(&mut library, 36, 12, samples.len(), false);
         assert_eq!(
             &row(&end, 9).chars().skip(9).collect::<String>(),
             &" ".repeat(27)
@@ -642,7 +826,7 @@ mod tests {
         check_grid(&end, 9, 180_000, samples.len());
 
         library.focus = Focus::Playback;
-        let returned = display(&library, 36, 12, downbeat, false);
+        let returned = display(&mut library, 36, 12, downbeat, false);
         assert_eq!(row(&returned, 4), row(&cue, 4));
         check_grid(&returned, 5, 123_456, downbeat);
         check_grid(&returned, 9, 180_000, downbeat);
@@ -662,7 +846,8 @@ mod tests {
         let _cleanup = RemoveFolder(folder.clone());
         let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xac\0\0\x10\xb1\x02\0\x04\0\x10\0data\x04\0\0\0\0\x20\0\xe0";
         std::fs::write(folder.join("B Bass.wav"), wav).unwrap();
-        std::fs::write(folder.join("C's 3rd Take.WAV"), wav).unwrap();
+        std::fs::write(folder.join("C's 3rd ? Alt.wav"), wav).unwrap();
+        std::fs::write(folder.join("C's 3rd ? Take.WAV"), wav).unwrap();
         std::fs::write(folder.join("Bad.wav"), b"broken").unwrap();
         std::fs::write(folder.join("Ignored.txt"), wav).unwrap();
 
@@ -675,19 +860,27 @@ mod tests {
             assert!(!library.key(KeyEvent::new(code, KeyModifiers::NONE), rate, commands));
         };
         key(&mut library, &mut commands, KeyCode::Char('/'));
-        for character in "c's 3".chars() {
+        for character in "c's 3rd ?".chars() {
             key(&mut library, &mut commands, KeyCode::Char(character));
         }
-        assert_eq!(library.query, "c's 3");
-        assert_eq!(library.matches.len(), 1);
+        assert_eq!(library.query, "c's 3rd ?");
+        assert_eq!(library.matches.len(), 2);
         assert!(library.loading.is_none());
         assert!(mixer.pop().is_err());
         key(&mut library, &mut commands, KeyCode::Enter);
+        key(&mut library, &mut commands, KeyCode::Down);
+        key(&mut library, &mut commands, KeyCode::Char('?'));
         key(&mut library, &mut commands, KeyCode::Char('1'));
+        assert!(library.loading.is_none());
+        key(&mut library, &mut commands, KeyCode::Esc);
+        assert!(matches!(library.focus, Focus::Results));
+        assert_eq!(library.selected, 1);
+        key(&mut library, &mut commands, KeyCode::Char('1'));
+        assert!(matches!(library.focus, Focus::Playback));
         assert!(library.loading.is_some());
 
         let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
-        let mut draw = |library: &Library, positions| {
+        let mut draw = |library: &mut Library, positions| {
             terminal
                 .draw(|frame| {
                     library.draw(frame, rate, positions, [ChannelStatus::default(); 2]);
@@ -709,33 +902,188 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let screen = draw(&library, playing);
-        assert!(screen.contains("A loading C's 3rd Take.WAV"));
+        let screen = draw(&mut library, playing);
+        assert!(screen.contains("A loading C's 3rd ? Take.WAV"));
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let (deck, buffer) = loop {
-            library.poll_load(&mut loads, &mut results);
-            if let Ok(request) = requests.pop() {
-                break request;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        assert!(deck == Deck::A);
+        let mut await_request =
+            |library: &mut Library, loads: &mut Producer<_>, results: &mut Consumer<_>| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    library.poll_load(loads, results);
+                    if let Ok(request) = requests.pop() {
+                        return request;
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+        let (deck, mut buffer) = await_request(&mut library, &mut loads, &mut results);
+        let mut engine = breaking_hz::engine::Engine::local(breaking_hz::engine::Grid::new(rate));
+        assert!(engine.load(Deck::A, &mut vec![[0.25; 2]; rate as usize * 3]));
+        engine.command(Command::Play(Deck::A));
+        let accepted = engine.load(deck, &mut buffer);
+        assert!(!accepted);
+        key(&mut library, &mut commands, KeyCode::Char('?'));
+        assert!(library.help_scroll.is_some());
+        assert!(
+            replies
+                .push(LoadResult {
+                    accepted,
+                    armed: false,
+                    buffer
+                })
+                .is_ok()
+        );
+        library.poll_load(&mut loads, &mut results);
+        key(&mut library, &mut commands, KeyCode::Esc);
+        assert!(matches!(library.focus, Focus::Playback));
+        assert!(draw(&mut library, playing).contains("Lower A fader to 0 to load"));
+        key(&mut library, &mut commands, KeyCode::Tab);
+        assert!(matches!(library.focus, Focus::Results));
+        assert_eq!(library.query, "c's 3rd ?");
+        assert_eq!(library.selected, 1);
+        assert!(draw(&mut library, playing).contains("Lower A fader to 0 to load"));
+
+        key(&mut library, &mut commands, KeyCode::Char('2'));
+        let (deck, mut buffer) = await_request(&mut library, &mut loads, &mut results);
+        assert!(deck == Deck::B);
         assert_eq!(buffer, [[0.25, -0.25]; 2]);
+        assert!(engine.load(deck, &mut buffer));
+        assert_eq!(engine.channel_status()[1].fader, 0);
+        assert_eq!(engine.track_positions()[1].encode(), 0);
+        let positions = engine.track_positions();
         assert!(
             replies
                 .push(LoadResult {
                     accepted: true,
+                    armed: false,
                     buffer: Vec::new()
                 })
                 .is_ok()
         );
         library.poll_load(&mut loads, &mut results);
-        assert!(draw(&library, playing).contains("A Loaded 1s — BPM · C's 3rd Take.WAV"));
+        assert!(draw(&mut library, positions).contains("B Loaded 1s — BPM · C's 3rd ? Take.WAV"));
+
+        let tap = |mixer: &mut Consumer<_>,
+                   library: &mut Library,
+                   commands: &mut Producer<_>,
+                   engine: &mut breaking_hz::engine::Engine,
+                   code| {
+            key(library, commands, code);
+            if let Ok(command) = mixer.pop() {
+                engine.command(command);
+            }
+        };
+        engine.command(Command::SetGrid(Deck::A, 120_000, 0));
+        for character in ['q', 'e', 'o', 'l'] {
+            tap(
+                &mut mixer,
+                &mut library,
+                &mut commands,
+                &mut engine,
+                KeyCode::Char(character),
+            );
+        }
+        assert_eq!(engine.channel_status().map(|status| status.fader), [90, 0]);
+        assert_eq!(
+            engine.channel_status().map(|status| status.bass_eq),
+            [90, 90]
+        );
+        assert!(engine.track_positions()[1].armed);
+        key(&mut library, &mut commands, KeyCode::Char('?'));
+        let mut compact = Terminal::new(TestBackend::new(36, 12)).unwrap();
+        let show = |library: &mut Library,
+                    terminal: &mut Terminal<TestBackend>,
+                    engine: &breaking_hz::engine::Engine| {
+            terminal
+                .draw(|frame| {
+                    library.draw(
+                        frame,
+                        rate,
+                        engine.track_positions(),
+                        engine.channel_status(),
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let help = show(&mut library, &mut compact, &engine);
+        assert!(help.contains("1 loads Deck A. 2 loads Deck B."));
+        assert!(help.contains("Volume down         Q      U"));
+        for code in [
+            KeyCode::Char('w'),
+            KeyCode::Char('k'),
+            KeyCode::Char('i'),
+            KeyCode::Tab,
+        ] {
+            key(&mut library, &mut commands, code);
+        }
+        assert!(mixer.pop().is_err(), "help must consume mixer input");
+        for _ in 0..30 {
+            key(&mut library, &mut commands, KeyCode::Down);
+        }
+        assert!(show(&mut library, &mut compact, &engine).contains("Recover a blocked load"));
+        compact.backend_mut().resize(30, 8);
+        assert!(show(&mut library, &mut compact, &engine).contains("Esc Back"));
+        compact.backend_mut().resize(48, 36);
+        assert!(show(&mut library, &mut compact, &engine).contains("Recover a blocked load"));
+        assert!(library.help_scroll.is_some());
+
+        tap(
+            &mut mixer,
+            &mut library,
+            &mut commands,
+            &mut engine,
+            KeyCode::Char('r'),
+        );
+        assert_eq!(engine.channel_status()[0].bass_eq, 90);
+        let mut crossing = [0.0; 2];
+        engine.render_stereo(rate as usize * 2 + 1, |sample| crossing = sample);
+        assert_eq!(engine.track_positions()[1].cursor, 1);
+        assert!(engine.track_positions()[1].playing);
+        let expected = 0.25_f32 * 0.9 * 0.9 * 0.5;
+        assert!(
+            (crossing[0] - expected).abs() < 1e-6,
+            "muted launch sample: {crossing:?}"
+        );
+        key(&mut library, &mut commands, KeyCode::Char('?'));
+        assert!(matches!(library.focus, Focus::Playback));
+        tap(
+            &mut mixer,
+            &mut library,
+            &mut commands,
+            &mut engine,
+            KeyCode::Char('i'),
+        );
+        assert_eq!(engine.channel_status()[1].fader, 10);
+        key(&mut library, &mut commands, KeyCode::Tab);
+        assert!(matches!(library.focus, Focus::Results));
+        assert_eq!(library.selected, 1);
+        assert_eq!(library.query, "c's 3rd ?");
+        key(&mut library, &mut commands, KeyCode::Char(';'));
+        key(&mut library, &mut commands, KeyCode::Char('?'));
+        assert!(matches!(&library.focus, Focus::Grid(Deck::B, value, true) if value == "?"));
+        assert!(library.help_scroll.is_none());
+        key(&mut library, &mut commands, KeyCode::Esc);
+        assert!(matches!(library.focus, Focus::Results));
+        key(&mut library, &mut commands, KeyCode::Char('?'));
+        assert!(library.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            rate,
+            &mut commands
+        ));
+        key(&mut library, &mut commands, KeyCode::Esc);
 
         key(&mut library, &mut commands, KeyCode::Char('/'));
-        for _ in 0..5 {
+        for _ in 0..9 {
             key(&mut library, &mut commands, KeyCode::Backspace);
         }
         for character in "bad".chars() {
@@ -750,8 +1098,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(requests.pop().is_err());
-        let screen = draw(&library, playing);
+        let screen = draw(&mut library, playing);
         assert!(screen.contains("A load failed"));
-        assert!(screen.contains("A Loaded 1s — BPM · C's 3rd Take.WAV"));
+        assert!(screen.contains("B Playing 1s — BPM · C's 3rd ? Take.WAV"));
     }
 }
