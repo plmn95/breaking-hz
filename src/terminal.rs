@@ -1,10 +1,10 @@
 use std::io::{self, IsTerminal};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering::Relaxed},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use signal_hook::consts::{SIGHUP, SIGTERM};
 
@@ -94,7 +94,7 @@ fn attached(block: &std::ffi::OsStr) -> io::Result<bool> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let result = Command::new("jq")
+    let parser = Command::new("jq")
         .args([
             "-e",
             r#"any(.clients[]; .connection_state == "connected" and .info.kind == "app")"#,
@@ -102,14 +102,49 @@ fn attached(block: &std::ffi::OsStr) -> io::Result<bool> {
         .stdin(rex.stdout.take().unwrap())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    Ok(rex.wait()?.success() && result?.success())
+        .spawn();
+    let mut parser = match parser {
+        Ok(child) => child,
+        Err(error) => {
+            stop_child(&mut rex);
+            return Err(error);
+        }
+    };
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let parsed = wait_until(&mut parser, deadline);
+    let connected = wait_until(&mut rex, deadline);
+    Ok(parsed? && connected?)
+}
+
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<bool> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            result => {
+                stop_child(child);
+                return result.map(|_| false);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn stalled_probe_is_terminated_and_reaped() {
+        let mut stalled = Command::new("sleep").arg("10").spawn().unwrap();
+        assert!(!wait_until(&mut stalled, Instant::now()).unwrap());
+        assert!(!stalled.try_wait().unwrap().unwrap().success());
+    }
 
     #[test]
     fn only_direct_graphics_terminals() {

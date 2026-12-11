@@ -515,7 +515,11 @@ impl Track {
         };
         self.cursor = (self.cursor + step).min(self.end());
         self.playing = self.cursor < self.end();
-        self.nudge.advance();
+        if self.playing {
+            self.nudge.advance();
+        } else {
+            self.reset_rate();
+        }
         self.prep_fade.render(sample)
     }
 }
@@ -666,7 +670,6 @@ impl Transport {
             }
             if track.cursor == track.end() {
                 track.cursor = track.cue();
-                track.reset_rate();
             }
             track.playing = true;
         }
@@ -707,6 +710,11 @@ impl Transport {
         let beat = i128::from(rate) * 60_000;
         let phase = i128::from(reference.cursor) - i128::from(reference.cue());
         let align = reference.playing && self.tracks[index].playing;
+        let nudge = if align {
+            reference.nudge
+        } else {
+            Nudge::default()
+        };
         self.reference = reference.playing.then_some(1 - index);
         let track = &mut self.tracks[index];
         if track.playing {
@@ -728,7 +736,7 @@ impl Transport {
             }
         }
         track.matched_bpm = Some(bpm);
-        track.nudge = Nudge::default();
+        track.nudge = nudge;
         track.update_filter();
         self.notice = Some([TransportNotice::SyncA, TransportNotice::SyncB][index]);
     }

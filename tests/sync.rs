@@ -80,3 +80,38 @@ fn beat_queue_carries_fractional_phase_across_buffers() {
     let elapsed = (wait + 505) * 125910 - beat;
     assert!((b.source_frame() - elapsed as f64 / 125323.).abs() < 0.004);
 }
+
+#[test]
+fn sync_after_end_survives_restart() {
+    let mut engine = Engine::local(Grid::new(48000));
+    for (deck, bpm) in [(Deck::A, 120000), (Deck::B, 126000)] {
+        assert!(engine.load(deck, &mut vec![[0.1; 2]; 4800]));
+        engine.command(Command::SetGrid(deck, bpm, 0));
+    }
+    engine.command(Command::Play(Deck::B));
+    engine.render(4800, |_| {});
+    assert!(!engine.track_positions()[1].playing);
+    engine.command(Command::Sync(Deck::B));
+    engine.command(Command::Toggle(Deck::B));
+    engine.render(126, |_| {});
+    let b = engine.track_positions()[1];
+    assert_eq!(b.bpm_milli, 120000);
+    assert_eq!(b.source_frame(), 120.);
+}
+
+#[test]
+fn live_sync_follows_remaining_nudge() {
+    let mut engine = Engine::local(Grid::new(48000));
+    for deck in [Deck::A, Deck::B] {
+        assert!(engine.load(deck, &mut vec![[0.1; 2]; 48000]));
+        engine.command(Command::SetGrid(deck, 120000, 0));
+        engine.command(Command::Play(deck));
+    }
+    engine.command(Command::Sync(Deck::A));
+    engine.command(Command::Nudge(Deck::A, true));
+    engine.render(1024, |_| {});
+    engine.command(Command::Sync(Deck::B));
+    engine.render(6000, |_| {});
+    let [a, b] = engine.track_positions();
+    assert_eq!(a.cursor, b.cursor);
+}
