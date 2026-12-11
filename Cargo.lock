@@ -66,8 +66,10 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "crossterm",
+ "libc",
  "ratatui",
  "rtrb",
+ "signal-hook",
 ]
 
 [[package]]

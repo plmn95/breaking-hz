@@ -77,6 +77,9 @@ pub fn run(
 ) -> Result<(), Box<dyn Error>> {
     let mut queue_full = false;
     loop {
+        if audio.stop.load(Relaxed) {
+            return Ok(());
+        }
         if audio.failed.load(Relaxed) {
             return Err("Audio output stopped. Check the default device and restart.".into());
         }

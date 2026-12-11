@@ -8,11 +8,17 @@ start on a downbeat. The MIT License covers the source and both generated loops.
 ## Run
 
 Install Rust 1.88 or later. On Debian or Ubuntu, install the ALSA development
-headers before building.
+headers and zlib development files before building. On macOS, install
+the Xcode command line tools for the system linker and zlib.
 
 ```sh
-sudo apt-get install libasound2-dev pkg-config
+sudo apt-get install libasound2-dev pkg-config zlib1g-dev
 ```
+
+In Rex, put the `rex` CLI and `jq` on PATH. When `REX_BLOCK` is set, the app
+checks for a connected Rex app in the pane's session. Three consecutive
+failed checks, including missing tools, stop playback. A terminal hangup
+or SIGTERM also stops playback.
 
 With a default audio output device available, open a terminal at least
 36 columns wide and 12 rows high.
@@ -67,8 +73,9 @@ cargo run --locked -- "/path/to/music folder"
 
 The browser lists WAVs in that folder by filename. It accepts stereo 16-bit
 PCM, including 44.1 kHz files, and converts both channels to the output
-device's sample rate. Direct Play uses the recorded tempo and pitch.
-Tracks play to the end and then stop.
+device's sample rate. Tracks play to the end and then stop.
+The loader analyzes the WAV and builds its waveform in the background.
+Long tracks can take several seconds to load and must fit in memory.
 
 | Key | Action |
 | --- | --- |
@@ -77,9 +84,12 @@ Tracks play to the end and then stop.
 | Enter / Esc | Return from search to results |
 | ↑ / ↓ | Select a result |
 | 1 / 2 | Load the selection into A / B from results |
-| A / J | Play A / B |
+| A / J | Play or pause A / B at the current position |
 | S / K | Stop and return A / B to its cue |
-| D / L | Arm A / B to match the other deck on its next four-beat bar |
+| D / L | Queue A / B against the playing deck, or press again to cancel |
+| Y | In the mixer, switch the next queue request between bar (default) and beat |
+| Z / M | Match A to B / B to A, snapping to the nearest beat if both play |
+| V / N | In the mixer, cycle waveform views / switch spectrum and deck colors |
 | G / H | Nudge synced A earlier / later |
 | [ / ] | Nudge synced B earlier / later |
 | F / ; | Open track prep for A / B |
@@ -114,18 +124,32 @@ playhead, Grid Start, Launch Cue, BPM, and metronome state.
 | C | Set Launch Cue to the nearest trusted bar |
 | X | Clear the explicit Launch Cue |
 | M | Toggle the metronome |
-| Y | Retry saving |
+| 0 | Make the nearest beat beat one, extending the grid back toward the start |
+| 1–4 | Zoom to 8, 4, 1 or 0.25 seconds, or use the wheel over the waveform |
+| P | Switch between pages and continuous scrolling |
+| V / N | Toggle pixels where supported / switch colors |
+| Y | Save the automatic grid or retry saving |
 | ? / Esc | Open Help / leave prep |
 
-The loader compares rhythmic pulses across up to six excerpts. Prep shows
-a suggested BPM when the excerpts agree.
-Short tracks, weak pulses or competing tempos can leave BPM undetermined.
-Suggestions cover 60–200 BPM. They never enable sync or change playback.
+Click or drag on the overview to seek. For steady 4/4 music at 95–155 BPM,
+the loader looks for recurring kicks, estimates the bar start and corrects
+sustained drift in memory. This can slightly change speed and pitch.
+**Check beat 1** means the beat is usable but the bar start is uncertain.
+Check the click early and late and use **0** to correct the bar rotation.
+Automatic grids stay in memory until you edit or save them.
+
+Existing manual records take priority and play on the original timeline.
+Edits made on drift-corrected audio save the correction with the grid and
+cue so reloads reproduce that timeline. No WAV data is written.
+
+Short tracks, weak pulses or competing tempos can leave the grid unset.
+A separate estimate across up to six excerpts may suggest 60–200 BPM.
+A suggestion alone does not enable sync.
 When a saved grid has a different tempo, press **B** in Prep to review the
 suggestion. Enter applies it at the saved Grid Start. The Launch Cue stays
 at its saved time. Select it again if the new tempo puts it off the grid.
 
-Pause on a downbeat and press **T** or **G** to create the first grid.
+If the grid is unset, pause on a downbeat and press **T** or **G** to create the first grid.
 Accept the prefilled BPM, edit it with Backspace, or type a tempo if the
 field is empty. Enter saves the grid at the position where you opened the
 editor. To specify a different start in seconds, enter both values, for
@@ -151,16 +175,22 @@ names, decks, and restarts. On macOS, records are under
 If a save fails, check that the state directory is writable and press Y
 to retry. WAV files remain untouched.
 
-Set both grids and start the outgoing deck before arming the incoming one.
+Both decks need grids for queueing or tempo matching. Start the outgoing
+deck and pause the incoming one before queueing. Switch timing with **Y**
+before pressing **D** or **L**. Changing timing leaves an existing queue
+alone. Pausing the reference or starting the incoming deck cancels the queue.
 The incoming deck starts at its saved Launch Cue on the outgoing deck's
-next reachable bar and matches its effective BPM. An unset Launch Cue
+next reachable bar or beat and matches its effective BPM. An unset Launch Cue
 uses Grid Start. If an edit puts a saved cue off the grid, seek and press
-C to reselect a bar, or press X to clear it. Direct Play starts from the
-current position, and the mixer Cue keys return the deck to Grid Start.
+C to reselect a bar, or press X to clear it. A/J let both decks play independently.
+Cancel any queue before using **Z** or **M**. With both decks running, the
+matched deck may jump up to half a beat for phase alignment away from track
+edges. With either paused, only the tempo changes. The mixer Cue keys return
+the deck to Grid Start and reset its speed.
 
 Re-pitch changes playback speed and pitch together. During an intro the
-first marked downbeat is the first available bar. If the callback receives
-Arm on a bar's launch frame, it targets the following bar. Editing either
+first marked downbeat is the first available bar. A queue request on an exact
+boundary targets the following boundary. Editing either
 grid or the saved cue while a launch is queued cancels the launch and
 displays a notice.
 
@@ -169,17 +199,21 @@ synced decks. Each nudge briefly changes the synced deck's speed by 5% for
 100 ms. It keeps the resulting phase shift and returns to the matched
 tempo. Cue or load resets the affected deck to its recorded rate.
 
-Both decks show the same four-second waveform window. The highlighted
-playhead sits one quarter of the way across, leaving about three seconds
-of look-ahead. After you set a grid, `│` marks a beat and `┃` marks a
-bar start. At 14 rows or more, each deck also shows a full-track overview
-of average short-window peaks with its current position highlighted.
+Both mixer waveforms scroll through four seconds of playback under fixed
+playheads a quarter of the way across. Taller views show low, mid and high
+frequencies in purple, green and gold. Brighter grid lines mark bar starts.
+Ghostty, Rex and Kitty use inline images at 36 × 18 or larger in the mixer
+and 36 × 15 in Prep. Other terminals, tmux and screen use cells. Compact
+views use `│` for beats and `┃` for bars. From 14 rows, the mixer also
+shows full-track overviews. Use **V** to cycle available views.
+
+Sync uses re-pitch without key lock. Phrase selection, transitions and
+fader moves are manual. The browser only plays local files.
 
 The first successful load in a session sets its fader to 100. Later loads
 start at zero. Lower a playing deck's fader to zero and let the fade finish
-before cueing or replacing it. Cue an armed deck with its fader muted to
-cancel the launch before replacing it. Wait for a queued launch before
-cueing or replacing its reference. If the audio engine refuses a load,
+before cueing or replacing it. Cancel a queued launch with D or L
+before replacing either deck or cueing its reference. If the audio engine refuses a load,
 the browser returns to the same selection. An unreadable or unsupported WAV
 leaves its assigned deck untouched.
 
@@ -198,6 +232,9 @@ leaves its assigned deck untouched.
 ## Verify
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked
 cargo test --locked
 ```
 
@@ -210,8 +247,10 @@ replacement protection, and outgoing audio through a three-track handoff.
 Fractional-tempo fixtures also verify Re-pitch click alignment across 32
 bars in both deck directions, nudge, cancellation and tempo carryover. The
 prep tests also cover the compact view, cue restoration after reload at a
-different device rate, and metronome timing early and late. The Linux and
-macOS pull-request jobs build the app and run the suite without
+different device rate, and metronome timing early and late. Generated fixtures also check kick
+phase against offbeat bass, automatic bar selection, drift correction,
+beat queues, pause, waveform markers, graphics cleanup and hangup detection.
+The Linux and macOS pull-request jobs build the app and run the suite without
 an audio device.
 
 For a live check, repeat the transition in Ghostty on macOS and Linux and in
@@ -227,3 +266,9 @@ and a listening check on headphones or speakers are pending. To rehearse
 Re-pitch in Rex, try both a small and a larger tempo correction with local
 tracks. Check the reference and effective BPM on screen, then listen for
 bar alignment, the pitch change and the result of a nudge.
+
+For a local WAV check, compare automatic grids with the click, queue on
+both timing settings and cancel a queue during playback. Open Help and
+Prep and resize across the image thresholds while both decks run. Check for
+leftover images. Close a Rex pane and disconnect the last Rex app separately
+to confirm that audio stops.

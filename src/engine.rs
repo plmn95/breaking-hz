@@ -76,8 +76,11 @@ pub enum Command {
     Fader(Deck, Step),
     BassEq(Deck, Step),
     Play(Deck),
+    Toggle(Deck),
+    Sync(Deck),
     Cue(Deck),
     Arm(Deck),
+    QueueDeck(Deck, crate::local::LaunchTiming),
     Nudge(Deck, bool),
     SetGrid(Deck, u32, usize),
     Prepare(Deck, PreparedGrid),
@@ -314,6 +317,10 @@ impl Engine {
             .map_or_else(Default::default, Transport::positions)
     }
 
+    pub fn launch_wait(&self) -> u64 {
+        self.local.as_ref().map_or(0, Transport::launch_wait)
+    }
+
     pub fn take_transport_notice(&mut self) -> Option<TransportNotice> {
         self.local.as_mut().and_then(|local| local.notice.take())
     }
@@ -397,7 +404,14 @@ impl Engine {
         if let Some(local) = &mut self.local {
             match command {
                 Command::Play(deck) => local.play(deck),
-                Command::Arm(deck) => local.arm(deck, self.grid.sample_rate),
+                Command::Toggle(deck) => local.toggle(deck, self.grid.sample_rate),
+                Command::Sync(deck) => local.sync(deck, self.grid.sample_rate),
+                Command::Arm(deck) => {
+                    local.arm(deck, self.grid.sample_rate, crate::local::LaunchTiming::Bar)
+                }
+                Command::QueueDeck(deck, timing) => {
+                    local.queue(deck, self.grid.sample_rate, timing)
+                }
                 Command::Nudge(deck, earlier) => local.nudge(deck, earlier, self.grid.sample_rate),
                 Command::SetGrid(deck, bpm, anchor) => local.grid(
                     deck,

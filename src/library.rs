@@ -2,11 +2,14 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use breaking_hz::engine::{ChannelStatus, Command, Deck, Step};
 use breaking_hz::local::{BeatGrid, LaunchCue, Stereo, TrackPosition, TransportNotice, decode_wav};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -14,10 +17,15 @@ use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use rtrb::{Consumer, Producer};
 
+use crate::VisualPoint;
+use crate::live_pixels::{LiveLane, LivePixels, VisualHistory};
 use crate::local_wave::LocalWave;
-use crate::prep::{Prep, record_directory, record_path};
+use crate::prep::{Prep, record_path};
+use crate::spectrum::{Palette, PrepPixels, Spectrum, Viewport};
 use crate::ui::mixer_line;
 use crate::{AudioState, LoadRequest, LoadResult};
+use breaking_hz::local::LaunchTiming;
+use cpal::traits::StreamTrait;
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -26,32 +34,43 @@ enum Action {
     Play,
     Cue,
     Arm,
+    Sync,
     Grid,
     Nudge(bool),
 }
 
 // Each row supplies the keys for both decks in dispatch and on screen.
-const BINDINGS: [(Action, &str, [char; 2]); 10] = [
+const BINDINGS: [(Action, &str, [char; 2]); 11] = [
     (Action::Volume(Step::Down), "Volume down", ['Q', 'U']),
     (Action::Volume(Step::Up), "Volume up", ['W', 'I']),
     (Action::LowEq(Step::Down), "Low EQ down", ['E', 'O']),
     (Action::LowEq(Step::Up), "Low EQ up", ['R', 'P']),
     (Action::Play, "Play", ['A', 'J']),
     (Action::Cue, "Cue", ['S', 'K']),
-    (Action::Arm, "Arm", ['D', 'L']),
+    (Action::Arm, "Queue", ['D', 'L']),
     (Action::Grid, "Prep", ['F', ';']),
     (Action::Nudge(true), "Nudge earlier", ['G', '[']),
     (Action::Nudge(false), "Nudge later", ['H', ']']),
+    (Action::Sync, "Sync BPM", ['Z', 'M']),
 ];
 
 fn mixer_keys(index: usize, down: usize, up: usize) -> String {
     format!("{}/{}", BINDINGS[down].2[index], BINDINGS[up].2[index])
 }
 
-fn transport_keys(index: usize) -> String {
+fn transport_keys(index: usize, position: TrackPosition) -> String {
     BINDINGS[4..8]
         .iter()
-        .map(|(_, label, keys)| format!("{} {label}", keys[index]))
+        .map(|(action, label, keys)| {
+            let label = if position.armed && matches!(action, Action::Arm) {
+                "Cancel"
+            } else if position.playing && matches!(action, Action::Play) {
+                "Pause"
+            } else {
+                label
+            };
+            format!("{} {label}", keys[index])
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -70,11 +89,14 @@ struct TrackView {
     name: String,
     length: usize,
     wave: LocalWave,
+    spectrum: Option<std::sync::Arc<Spectrum>>,
     prep: Option<Prep>,
     saved_prep: Option<Prep>,
+    drift: Vec<i32>,
     suggestion: Option<u32>,
     record: Option<PathBuf>,
     read_notice: String,
+    bar_label: &'static str,
 }
 
 struct Prepared {
@@ -84,7 +106,7 @@ struct Prepared {
 
 enum LoadStage {
     Decoding(Receiver<std::io::Result<Prepared>>),
-    Installing(TrackView),
+    Installing(Box<TrackView>),
 }
 
 struct Loading {
@@ -108,6 +130,13 @@ struct PrepView {
     metronome: bool,
 }
 
+pub struct MixerChannels {
+    pub commands: Producer<Command>,
+    pub loads: Producer<LoadRequest>,
+    pub results: Consumer<LoadResult>,
+    pub timeline: Consumer<VisualPoint>,
+}
+
 pub struct Library {
     entries: Vec<Entry>,
     matches: Vec<usize>,
@@ -120,6 +149,16 @@ pub struct Library {
     notice: String,
     positions: [TrackPosition; 2],
     record_directory: Option<PathBuf>,
+    detail_pixels: bool,
+    detail_classic: bool,
+    timing: LaunchTiming,
+    launch_wait: u64,
+    graphics: bool,
+    live_pixels: bool,
+    revisions: [u64; 2],
+    detail_zoom: usize,
+    detail_page: bool,
+    detail_spectrum: bool,
 }
 
 impl Library {
@@ -153,7 +192,17 @@ impl Library {
             help_scroll: None,
             notice: String::new(),
             positions: Default::default(),
-            record_directory: record_directory(),
+            record_directory: crate::prep::record_directory(),
+            detail_pixels: true,
+            detail_classic: false,
+            live_pixels: true,
+            graphics: crate::terminal::graphics(),
+            revisions: [0; 2],
+            detail_zoom: 1,
+            timing: LaunchTiming::Bar,
+            launch_wait: 0,
+            detail_page: true,
+            detail_spectrum: true,
         })
     }
 
@@ -162,11 +211,33 @@ impl Library {
         terminal: &mut DefaultTerminal,
         rate: u32,
         audio: &AudioState,
-        mut commands: Producer<Command>,
-        mut loads: Producer<LoadRequest>,
-        mut results: Consumer<LoadResult>,
+        channels: MixerChannels,
+        stream: &cpal::Stream,
     ) -> Result<(), Box<dyn Error>> {
+        let MixerChannels {
+            mut commands,
+            mut loads,
+            mut results,
+            mut timeline,
+        } = channels;
+        struct RestoreMouse;
+        impl Drop for RestoreMouse {
+            fn drop(&mut self) {
+                let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
+            }
+        }
+        crossterm::execute!(std::io::stdout(), event::EnableMouseCapture)?;
+        let _restore_mouse = RestoreMouse;
+        let mut pixels = PrepPixels::default();
+        let mut live = LivePixels::new();
+        let mut next_live = Instant::now();
+        let mut history = VisualHistory::default();
+        let mut next_pixels = Instant::now();
+        let mut previous_size = None;
         loop {
+            if audio.stop.load(Relaxed) {
+                return Ok(());
+            }
             if audio.failed.load(Relaxed) {
                 return Err("Audio output stopped. Check the default device and restart.".into());
             }
@@ -190,14 +261,234 @@ impl Library {
                 .each_ref()
                 .map(|slot| TrackPosition::decode(slot.load(Relaxed)));
             self.positions = positions;
+            self.launch_wait = audio.launch_wait.load(Relaxed);
             let channels = ChannelStatus::decode_pair(audio.channels.load(Relaxed));
-            terminal.draw(|frame| self.draw(frame, rate, positions, channels))?;
-            if event::poll(Duration::from_millis(20))?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-                && self.key(key, rate, &mut commands)
+            let size = terminal.size()?;
+            if previous_size.replace(size) != Some(size) {
+                live.clear()?;
+                pixels.clear()?;
+                next_live = Instant::now();
+                next_pixels = next_live;
+            }
+            let live_visible = self.show_live_pixels(size.width, size.height);
+            if !live_visible {
+                live.clear()?;
+            }
+            if !self.show_pixels(size.width, size.height) {
+                pixels.clear()?;
+            }
+            history.collect(&mut timeline);
+            let area = terminal
+                .draw(|frame| self.draw(frame, rate, positions, channels))?
+                .area;
+            if self.show_live_pixels(area.width, area.height) && Instant::now() >= next_live {
+                let rows = Self::live_rows(area.height);
+                let grids: [Option<BeatGrid>; 2] = self.tracks.each_ref().map(|track| {
+                    let prep = track.as_ref()?.prep?;
+                    Some(BeatGrid::new(
+                        rate,
+                        prep.bpm,
+                        Prep::frame(prep.anchor, rate),
+                    ))
+                });
+                let audible_cursors = history.cursors(stream.now(), rate, positions);
+                let lanes = std::array::from_fn(|index| {
+                    let track = self.tracks[index].as_ref()?;
+                    let position = positions[index];
+                    let mut view =
+                        self.mix_view(index, track, position, rate, grids[index].as_ref());
+                    view.cursor = audible_cursors[index];
+                    Some(LiveLane {
+                        wave: track.spectrum.as_ref()?,
+                        view,
+                        track_revision: self.revisions[index],
+                        advancing: position.playing,
+                        y: 4 + index as u16 * (3 + rows),
+                    })
+                });
+                live.show(lanes, area.width, rows)?;
+                next_live = advance_frame(next_live, Duration::from_nanos(16_666_667));
+            }
+            if self.show_pixels(size.width, size.height)
+                && Instant::now() >= next_pixels
+                && let Focus::Prep(view) = &self.focus
+                && let Some(track) = &self.tracks[view.deck as usize]
+                && let Some(wave) = &track.spectrum
             {
-                return Ok(());
+                let grid = track
+                    .prep
+                    .map(|prep| BeatGrid::new(rate, prep.bpm, Prep::frame(prep.anchor, rate)));
+                let viewport = self.prep_viewport(
+                    view.deck,
+                    track,
+                    rate,
+                    positions[view.deck as usize],
+                    grid.as_ref(),
+                );
+                pixels.show(
+                    wave,
+                    &viewport,
+                    view.deck as u8,
+                    size.width,
+                    Self::prep_rows(size.height),
+                    4,
+                )?;
+                next_pixels = next_pixels.max(Instant::now() - Duration::from_millis(16))
+                    + Duration::from_millis(33);
+            }
+            let wait = if live_visible {
+                next_live.saturating_duration_since(Instant::now())
+            } else if self.show_pixels(size.width, size.height) {
+                next_pixels
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20))
+            } else {
+                Duration::from_millis(20)
+            };
+            if event::poll(wait)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if self.key(key, rate, &mut commands) {
+                            return Ok(());
+                        }
+                    }
+                    Event::Resize(..) => previous_size = None,
+                    Event::Mouse(mouse) => {
+                        self.detail_mouse(mouse, size.width, size.height, &mut commands)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn live_rows(height: u16) -> u16 {
+        ((height - 11) / 2).clamp(3, 10)
+    }
+
+    fn show_live_pixels(&self, width: u16, height: u16) -> bool {
+        width >= 36
+            && height >= 18
+            && self.graphics
+            && self.live_pixels
+            && !self.detail_classic
+            && self.help_scroll.is_none()
+            && matches!(self.focus, Focus::Playback)
+    }
+
+    fn mix_view<'a>(
+        &self,
+        index: usize,
+        track: &TrackView,
+        position: TrackPosition,
+        rate: u32,
+        grid: Option<&'a BeatGrid>,
+    ) -> Viewport<'a> {
+        let speed = match (position.bpm_milli, track.prep) {
+            (0, _) | (_, None) => 1.0,
+            (bpm, Some(prep)) => f64::from(bpm) / f64::from(prep.bpm),
+        };
+        Viewport {
+            frames: track.length,
+            frames_per_second: f64::from(rate) * speed,
+            cursor: position.source_frame(),
+            seconds: 4.0,
+            playhead_fraction: 0.25,
+            page: false,
+            palette: self.wave_palette(index),
+            grid,
+            cue: track
+                .prep
+                .and_then(|prep| prep.cue)
+                .map(|cue| Prep::frame(cue, rate)),
+        }
+    }
+
+    fn prep_rows(height: u16) -> u16 {
+        height.saturating_sub(11).clamp(2, 10)
+    }
+
+    fn show_pixels(&self, width: u16, height: u16) -> bool {
+        width >= 36
+            && height >= 15
+            && self.graphics
+            && self.detail_pixels
+            && self.help_scroll.is_none()
+            && matches!(self.focus, Focus::Prep(_))
+    }
+
+    fn prep_viewport<'a>(
+        &self,
+        deck: Deck,
+        track: &TrackView,
+        rate: u32,
+        position: TrackPosition,
+        grid: Option<&'a BeatGrid>,
+    ) -> Viewport<'a> {
+        Viewport {
+            frames: track.length,
+            frames_per_second: f64::from(rate),
+            cursor: position.source_frame(),
+            seconds: [8.0, 4.0, 1.0, 0.25][self.detail_zoom],
+            playhead_fraction: 0.5,
+            page: self.detail_page,
+            palette: self.wave_palette(deck as usize),
+            grid,
+            cue: track
+                .prep
+                .and_then(|prep| prep.cue)
+                .map(|cue| Prep::frame(cue, rate)),
+        }
+    }
+
+    fn wave_palette(&self, index: usize) -> Palette {
+        if self.detail_spectrum {
+            Palette::Spectrum
+        } else {
+            [Palette::DeckA, Palette::DeckB][index]
+        }
+    }
+
+    fn palette_name(&self) -> &'static str {
+        if self.detail_spectrum {
+            "Spectrum"
+        } else {
+            "Deck"
+        }
+    }
+
+    fn detail_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        width: u16,
+        height: u16,
+        commands: &mut Producer<Command>,
+    ) {
+        if self.help_scroll.is_some() || width < 36 || height < 12 {
+            return;
+        }
+        if let Focus::Prep(view) = &self.focus
+            && view.input.is_none()
+        {
+            let overview = 4 + Self::prep_rows(height);
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Drag(MouseButton::Left)
+                    if mouse.row == overview =>
+                {
+                    let track = self.tracks[view.deck as usize]
+                        .as_ref()
+                        .expect("prep track");
+                    let frame = usize::from(mouse.column) * track.length / usize::from(width);
+                    let _ = commands.push(Command::PrepTransport(view.deck, Some(frame)));
+                }
+                MouseEventKind::ScrollUp if (4..overview).contains(&mouse.row) => {
+                    self.detail_zoom = (self.detail_zoom + 1).min(3)
+                }
+                MouseEventKind::ScrollDown if (4..overview).contains(&mouse.row) => {
+                    self.detail_zoom = self.detail_zoom.saturating_sub(1)
+                }
+                _ => {}
             }
         }
     }
@@ -306,6 +597,29 @@ impl Library {
         let KeyCode::Char(character) = key.code else {
             return false;
         };
+        if matches!(character, 'y' | 'Y') && matches!(self.focus, Focus::Playback) {
+            self.timing = match self.timing {
+                LaunchTiming::Bar => LaunchTiming::Beat,
+                LaunchTiming::Beat => LaunchTiming::Bar,
+            };
+            self.notice = "Timing applies to the next queue request".into();
+            return false;
+        }
+        if matches!(character, 'n' | 'N') && matches!(self.focus, Focus::Playback) {
+            self.detail_spectrum = !self.detail_spectrum;
+            return false;
+        }
+        if matches!(character, 'v' | 'V') && matches!(self.focus, Focus::Playback) {
+            if self.graphics && self.live_pixels && !self.detail_classic {
+                self.live_pixels = false;
+            } else if self.detail_classic {
+                self.detail_classic = false;
+                self.live_pixels = true;
+            } else {
+                self.detail_classic = true;
+            }
+            return false;
+        }
         let Some((action, deck)) = BINDINGS.iter().find_map(|&(action, _, keys)| {
             keys.iter()
                 .position(|&key| key == character.to_ascii_uppercase())
@@ -316,9 +630,10 @@ impl Library {
         let command = match action {
             Action::Volume(step) => Command::Fader(deck, step),
             Action::LowEq(step) => Command::BassEq(deck, step),
-            Action::Play => Command::Play(deck),
+            Action::Play => Command::Toggle(deck),
+            Action::Sync => Command::Sync(deck),
             Action::Cue => Command::Cue(deck),
-            Action::Arm => Command::Arm(deck),
+            Action::Arm => Command::QueueDeck(deck, self.timing),
             Action::Nudge(earlier) => Command::Nudge(deck, earlier),
             Action::Grid => {
                 if self.loading.as_ref().is_some_and(|load| load.deck == deck) {
@@ -388,6 +703,22 @@ impl Library {
 
         let mut edit = track.prep;
         let command = match code {
+            KeyCode::Char('v' | 'V') => {
+                self.detail_pixels = !self.detail_pixels;
+                return;
+            }
+            KeyCode::Char('n' | 'N') => {
+                self.detail_spectrum = !self.detail_spectrum;
+                return;
+            }
+            KeyCode::Char('p' | 'P') => {
+                self.detail_page = !self.detail_page;
+                return;
+            }
+            KeyCode::Char(zoom @ '1'..='4') => {
+                self.detail_zoom = usize::from(zoom as u8 - b'1');
+                return;
+            }
             KeyCode::Esc => {
                 if view.metronome && commands.push(Command::Metronome(None)).is_err() {
                     self.notice = "Audio busy. Press Esc again.".into();
@@ -464,6 +795,27 @@ impl Library {
                     _ => track.length - 1,
                 };
                 Some(Command::PrepTransport(deck, Some(frame)))
+            }
+            KeyCode::Char('0') => {
+                let Some(prep) = &mut edit else {
+                    self.notice = "T Enter BPM first".into();
+                    return;
+                };
+                let beat = prep.bar_seconds() / 4.;
+                let nearest = ((seconds - prep.anchor) / beat).round();
+                let new_start = prep.anchor + nearest * beat;
+                if new_start < 0. || Prep::frame(new_start, rate) >= track.length {
+                    self.notice = "Choose a beat inside the track".into();
+                    return;
+                }
+                // Rotate the bar numbering while retaining the whole intro grid.
+                let start = new_start.rem_euclid(prep.bar_seconds());
+                prep.anchor = if prep.bar_seconds() - start < 0.5 / f64::from(rate) {
+                    0.
+                } else {
+                    start
+                };
+                None
             }
             KeyCode::Char('g' | 'G') => {
                 edit.as_mut().unwrap().anchor = seconds;
@@ -554,12 +906,18 @@ impl Library {
             *notice = "Audio busy. Try again.".into();
             return false;
         }
+        if track
+            .prep
+            .is_none_or(|old| old.anchor != prep.anchor || old.bpm != prep.bpm)
+        {
+            track.bar_label = "Manual";
+        }
         track.prep = Some(prep);
         let saved = current.is_some()
             && track
                 .record
                 .as_deref()
-                .is_some_and(|path| prep.save(path).is_ok());
+                .is_some_and(|path| prep.save_record(path, &track.drift).is_ok());
         if saved {
             track.saved_prep = Some(prep);
         }
@@ -594,32 +952,73 @@ impl Library {
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new().spawn(move || {
             let prepared = std::fs::read(path).and_then(|bytes| {
-                let samples = decode_wav(&bytes, rate)?;
+                let mut samples = decode_wav(&bytes, rate)?;
                 let record = directory
                     .as_deref()
                     .map(|directory| record_path(directory, &bytes));
                 let mut read_notice = String::new();
-                let saved_prep = record.as_deref().and_then(|path| match Prep::read(path) {
-                    Ok(prep) => prep,
-                    _ => {
-                        read_notice = "Saved prep unreadable. Open Prep".into();
-                        None
-                    }
-                });
+                let mut drift = Vec::new();
+                let saved_prep = record
+                    .as_deref()
+                    .and_then(|path| match Prep::read_record(path) {
+                        Ok(Some((prep, offsets))) => {
+                            drift = offsets;
+                            Some(prep)
+                        }
+                        Ok(None) => None,
+                        _ => {
+                            read_notice = "Saved prep unreadable. Open Prep".into();
+                            None
+                        }
+                    });
+                if !drift.is_empty() && !crate::pulse::stabilize(&mut samples, rate, &drift) {
+                    return Err(std::io::Error::other("Invalid saved drift correction"));
+                }
                 let prep = saved_prep.filter(|prep| prep.engine(rate, samples.len()).is_some());
                 if prep != saved_prep {
                     read_notice = "Saved prep unreadable. Open Prep".into();
+                }
+                let mut bar_label = "Saved";
+                let mut prep = prep;
+                let mut suggestion = crate::tempo::estimate(&samples, rate);
+                if saved_prep.is_none()
+                    && read_notice.is_empty()
+                    && let Some((bpm, anchor, offsets)) = crate::pulse::detect(&samples, rate)
+                {
+                    let adjusted = crate::pulse::stabilize(&mut samples, rate, &offsets);
+                    if adjusted {
+                        drift = offsets;
+                    }
+                    suggestion = Some(bpm);
+                    let anchor = crate::pulse::kick_phase(&samples, rate, bpm, anchor);
+                    let shift = crate::pulse::downbeat(&samples, rate, bpm, anchor);
+                    bar_label = if shift.is_some() {
+                        "Auto 4/4"
+                    } else {
+                        "Check beat 1"
+                    };
+                    let anchor = anchor + shift.unwrap_or(0) as f64 * 60000.0 / f64::from(bpm);
+                    prep = Some(Prep {
+                        bpm,
+                        anchor,
+                        cue: None,
+                    });
+                    let timing = if adjusted { " · drift adjusted" } else { "" };
+                    read_notice = format!("{bar_label} · grid starts at {anchor:.3}s{timing}");
                 }
                 Ok(Prepared {
                     view: TrackView {
                         name: worker_name,
                         length: samples.len(),
                         wave: LocalWave::new(&samples, rate),
+                        spectrum: Some(std::sync::Arc::new(Spectrum::new(&samples, rate))),
                         prep,
                         saved_prep,
-                        suggestion: crate::tempo::estimate(&samples, rate),
+                        drift,
+                        suggestion,
                         record,
                         read_notice,
+                        bar_label,
                     },
                     samples,
                 })
@@ -656,7 +1055,7 @@ impl Library {
                         .prep
                         .and_then(|prep| prep.engine(rate, prepared.view.length));
                     if loads.push((load.deck, prepared.samples, grid)).is_ok() {
-                        load.stage = LoadStage::Installing(prepared.view);
+                        load.stage = LoadStage::Installing(Box::new(prepared.view));
                         self.loading = Some(load);
                         return;
                     }
@@ -678,7 +1077,8 @@ impl Library {
                         } else {
                             view.read_notice.clone()
                         };
-                        self.tracks[load.deck as usize] = Some(view);
+                        self.tracks[load.deck as usize] = Some(*view);
+                        self.revisions[load.deck as usize] += 1;
                         return;
                     }
                     if matches!(self.focus, Focus::Playback) && self.help_scroll.is_none() {
@@ -729,7 +1129,11 @@ impl Library {
                 )
             });
         let grid_line = match track.prep {
-            Some(prep) => format!("Grid Start {anchor} · BPM {}", format_bpm(prep.bpm)),
+            Some(prep) => format!(
+                "Grid Start {anchor} · BPM {} · {}",
+                format_bpm(prep.bpm),
+                track.bar_label
+            ),
             None => match track.suggestion {
                 Some(bpm) => format!("Grid unset · Suggested BPM {}", format_bpm(bpm)),
                 None => "BPM undetermined · T Enter manually".into(),
@@ -746,14 +1150,23 @@ impl Library {
                 if position.playing { "▶" } else { "■" }
             )),
         ];
-        lines.extend(track.wave.detail(
-            area.width,
-            f64::from(rate),
-            track.length,
-            position.source_frame(),
-            grid.as_ref(),
-            color,
-        ));
+        let rows = Self::prep_rows(area.height);
+        let pixels = self.show_pixels(area.width, area.height);
+        let viewport = self.prep_viewport(view.deck, track, rate, position, grid.as_ref());
+        if pixels {
+            lines.resize(lines.len() + usize::from(rows), Line::default());
+        } else if let Some(wave) = &track.spectrum {
+            lines.extend(wave.text(&viewport, usize::from(area.width), usize::from(rows)));
+        } else {
+            lines.extend(track.wave.detail(
+                area.width,
+                f64::from(rate),
+                track.length,
+                position.source_frame(),
+                grid.as_ref(),
+                color,
+            ));
+        }
         lines.push(
             track
                 .wave
@@ -771,7 +1184,9 @@ impl Library {
             )));
         } else {
             lines.push(Line::from("←→↑↓ Seek   Space Play/Pause   +/-"));
-            lines.push(Line::from("G Grid Start   T BPM   M Click"));
+            lines.push(Line::from(
+                "G Grid Start   T BPM   M Click   0 Nearest beat = 1",
+            ));
             let cue_keys = match (track.prep, track.suggestion) {
                 (Some(prep), Some(bpm)) if prep.bpm != bpm => {
                     format!("C Cue X Clear B Use {} BPM ?", format_bpm(bpm))
@@ -779,7 +1194,20 @@ impl Library {
                 _ => "C Set Cue   X Clear   ? Help".into(),
             };
             lines.push(Line::from(cue_keys));
-            lines.push(Line::from("Esc Back   , . / [ ] Move Grid"));
+            lines.push(Line::from(format!(
+                "1–4 Zoom {}s  V {}  P {}  N {}",
+                viewport.seconds,
+                if pixels || !self.graphics {
+                    "Cells"
+                } else {
+                    "Pixels"
+                },
+                if self.detail_page { "Page" } else { "Scroll" },
+                self.palette_name()
+            )));
+            if area.height >= 15 {
+                lines.push(Line::from("Overview Click/Drag · ←→ Fine · Esc Back"));
+            }
         }
         lines.push(Line::from(self.notice.as_str()));
         frame.render_widget(Paragraph::new(lines), area);
@@ -817,7 +1245,21 @@ impl Library {
         let b_grid = BINDINGS[7].2[1];
         lines.extend([
             String::new(),
-            "Launch on the next bar".into(),
+            "A/J play or pause each deck.".into(),
+            "Z matches A to B. M matches B to A.".into(),
+            "During playback Sync snaps to the".into(),
+            "nearest beat and matches tempo.".into(),
+            "Sync uses re-pitch. Cue resets it.".into(),
+            "Both grids required. Cancel any".into(),
+            "queue before matching tempo.".into(),
+            "V switches views. N changes colors.".into(),
+            "Pixels in Ghostty, Rex or Kitty.".into(),
+            "Use 36×18 for mixer, 36×15 in Prep.".into(),
+            "Rex needs rex and jq on PATH.".into(),
+            "Queue a launch".into(),
+            "Y chooses next bar or next beat.".into(),
+            "Repeat the queue key to cancel.".into(),
+            "Starts at launch cue or grid start.".into(),
             "Set both grids and play a deck.".into(),
             format!("Press {b_arm} for B or {a_arm} for A."),
             "Raise its fader after launch.".into(),
@@ -825,6 +1267,12 @@ impl Library {
             "pitch. Nudge while synced.".into(),
             String::new(),
             "Prepare a loaded track".into(),
+            "Auto grid for steady 4/4, 95–155.".into(),
+            "Check beat 1 and drift by ear.".into(),
+            "Weak pulse? Set a manual grid.".into(),
+            "1–4 zoom. P pages or scrolls.".into(),
+            "V cells/pixels. N changes colors.".into(),
+            "Click or drag overview to seek.".into(),
             format!("{a_grid} opens A. {b_grid} opens B."),
             "←/→ seek 10 ms. ↑/↓ seek 1 s.".into(),
             "PgUp/PgDn seek 10 s. Home/End jump.".into(),
@@ -834,12 +1282,13 @@ impl Library {
             "G sets Grid Start here. Confirm BPM.".into(),
             ",/. move grid 10 ms. [/] move 1 beat".into(),
             "C selects the nearest trusted bar.".into(),
-            "X clears the cue. Y retries save.".into(),
+            "X clears cue. Y saves or retries.".into(),
             "M toggles the click. Esc exits.".into(),
+            "0 makes the nearest beat beat one.".into(),
             String::new(),
             "Recover a blocked load".into(),
             "Lower its fader to zero and wait".into(),
-            "for the fade. Cue cancels an arm.".into(),
+            "for the fade. D/L cancels a queue.".into(),
             "Retry from the same WAV result.".into(),
         ]);
         if body.width < 36 {
@@ -875,7 +1324,14 @@ impl Library {
         }
         let browse = matches!(self.focus, Focus::Results | Focus::Search);
         let show_overview = area.height >= 14;
-        let deck_height = 4 + u16::from(show_overview);
+        let tall = !browse && !self.detail_classic && area.height >= 18;
+        let wave_rows = if tall {
+            Self::live_rows(area.height)
+        } else {
+            2
+        };
+        let pixels = self.show_live_pixels(area.width, area.height);
+        let deck_height = 2 + wave_rows + u16::from(show_overview);
         let [header, a, b, footer] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Length(deck_height),
@@ -887,6 +1343,10 @@ impl Library {
             || self.notice.clone(),
             |load| format!("{} loading {}", deck_name(load.deck), load.name),
         );
+        let timing = match self.timing {
+            LaunchTiming::Bar => "Bar",
+            LaunchTiming::Beat => "Beat",
+        };
         let hints = match &self.focus {
             Focus::Search => [
                 input_line("Search > ", &self.query, area.width),
@@ -904,9 +1364,25 @@ impl Library {
                 },
             ],
             Focus::Playback => [
-                "Tab Tracks / Find ? Help ^C Quit".into(),
-                format!("A {} G/H ±", transport_keys(0)),
-                format!("B {} [/] ±", transport_keys(1)),
+                if area.width >= 69 {
+                    format!(
+                        "Tab Tracks  / Find  Y Next {timing}  V {}  N {}  ? Help  ^C Quit",
+                        if pixels {
+                            "Cells"
+                        } else if self.detail_classic && self.graphics {
+                            "Pixels"
+                        } else if self.detail_classic {
+                            "Cells"
+                        } else {
+                            "Classic"
+                        },
+                        self.palette_name()
+                    )
+                } else {
+                    format!("Tab Tracks  Y Next {timing}  ? Help ^C")
+                },
+                format!("A {} Z Sync G/H ±", transport_keys(0, positions[0])),
+                format!("B {} M Sync [/] ±", transport_keys(1, positions[1])),
             ],
         };
         frame.render_widget(Paragraph::new(hints.map(Line::from).to_vec()), header);
@@ -916,8 +1392,15 @@ impl Library {
             let position = positions[index];
             let mut lines = Vec::new();
             if let Some(track) = &self.tracks[index] {
+                let countdown;
                 let status = if position.armed {
-                    "Armed"
+                    countdown = format!("Queued {:.2}s", self.launch_wait as f64 / f64::from(rate));
+                    &countdown
+                } else if !position.playing && position.synced {
+                    "Matched"
+                } else if !position.playing && position.cursor > 0 && position.cursor < track.length
+                {
+                    "Paused"
                 } else if position.reference && position.synced {
                     "Ref Sync"
                 } else if position.reference {
@@ -949,20 +1432,39 @@ impl Library {
                     (f64::from(effective_bpm) / 1000.0).to_string()
                 };
                 lines.push(Line::from(format!(
-                    "{label} {status} {remaining}s {bpm} BPM · {}",
+                    "{label} {status} {remaining}s {bpm} BPM{} · {}",
+                    if track.bar_label == "Check beat 1" {
+                        " · Check beat 1"
+                    } else {
+                        ""
+                    },
                     track.name
                 )));
                 let grid = track
                     .prep
                     .map(|prep| BeatGrid::new(rate, prep.bpm, Prep::frame(prep.anchor, rate)));
-                lines.extend(track.wave.detail(
-                    deck_area.width,
-                    f64::from(rate) * speed,
-                    track.length,
-                    position.source_frame(),
-                    grid.as_ref(),
-                    color,
-                ));
+                if pixels {
+                    let playhead =
+                        format!("{:width$}│", "", width = usize::from(deck_area.width / 4));
+                    lines.extend((0..wave_rows).map(|_| {
+                        Line::styled(playhead.clone(), Style::new().fg(Color::Rgb(243, 250, 255)))
+                    }));
+                } else if tall && let Some(wave) = &track.spectrum {
+                    lines.extend(wave.text(
+                        &self.mix_view(index, track, position, rate, grid.as_ref()),
+                        usize::from(deck_area.width),
+                        usize::from(wave_rows),
+                    ));
+                } else {
+                    lines.extend(track.wave.detail(
+                        deck_area.width,
+                        f64::from(rate) * speed,
+                        track.length,
+                        position.source_frame(),
+                        grid.as_ref(),
+                        color,
+                    ));
+                }
                 if show_overview {
                     lines.push(track.wave.overview(
                         deck_area.width,
@@ -1026,6 +1528,12 @@ impl Library {
     }
 }
 
+fn advance_frame(previous: Instant, period: Duration) -> Instant {
+    let next = previous + period;
+    let now = Instant::now();
+    if next < now { now + period } else { next }
+}
+
 fn input_line(label: &str, value: &str, width: u16) -> String {
     let mut available = usize::from(width).saturating_sub(label.len());
     for (offset, character) in value.char_indices().rev() {
@@ -1062,15 +1570,18 @@ mod tests {
             name: name.into(),
             length: samples.len(),
             wave: LocalWave::new(&samples, rate),
+            spectrum: None,
             prep: grid.map(|(bpm, anchor)| Prep {
                 bpm,
                 anchor: anchor as f64 / f64::from(rate),
                 cue: None,
             }),
             saved_prep: None,
+            drift: vec![],
             suggestion: None,
             record: None,
             read_notice: String::new(),
+            bar_label: "Manual",
         };
         let mut library = Library {
             tracks: [
@@ -1091,6 +1602,16 @@ mod tests {
             notice: String::new(),
             positions: Default::default(),
             record_directory: None,
+            detail_pixels: false,
+            detail_classic: true,
+            graphics: false,
+            live_pixels: false,
+            revisions: [0; 2],
+            detail_zoom: 1,
+            timing: LaunchTiming::Bar,
+            launch_wait: 0,
+            detail_page: true,
+            detail_spectrum: true,
         };
         let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
         let mut display = |library: &mut Library, width, height, cursor, playing| {
@@ -1137,8 +1658,8 @@ mod tests {
         };
 
         let cue = display(&mut library, 36, 12, downbeat, false);
-        assert!(row(&cue, 3).contains("A Loaded"));
-        assert!(row(&cue, 7).contains("B Loaded"));
+        assert!(row(&cue, 3).contains("A Paused"));
+        assert!(row(&cue, 7).contains("B Paused"));
         assert!(row(&cue, 6).contains("Vol Q/W"));
         assert!(row(&cue, 10).contains("Vol U/I"));
         assert_eq!(row(&cue, 9), " ".repeat(36));
@@ -1201,6 +1722,49 @@ mod tests {
         check_grid(&returned, 9, 180_000, downbeat);
     }
 
+    #[test]
+    fn mixer_bindings_and_graphics_follow_focus() {
+        let mut library = Library::open(std::env::current_dir().unwrap()).unwrap();
+        library.focus = Focus::Playback;
+        library.graphics = false;
+        let (mut commands, mut receive) = RingBuffer::new(8);
+        let mut press = |lib: &mut Library, key| {
+            lib.key(
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                8000,
+                &mut commands,
+            );
+        };
+        for key in "ajdzmylvvv".chars() {
+            press(&mut library, key);
+        }
+        for expected in [
+            Command::Toggle(Deck::A),
+            Command::Toggle(Deck::B),
+            Command::QueueDeck(Deck::A, LaunchTiming::Bar),
+            Command::Sync(Deck::A),
+            Command::Sync(Deck::B),
+            Command::QueueDeck(Deck::B, LaunchTiming::Beat),
+        ] {
+            assert!(receive.pop().unwrap() == expected);
+        }
+        assert!(!library.show_live_pixels(80, 24));
+        library.graphics = true;
+        press(&mut library, 'v');
+        assert!(library.show_live_pixels(80, 24));
+        assert!(!library.show_live_pixels(80, 12));
+        press(&mut library, '?');
+        assert!(!library.show_live_pixels(80, 24));
+        press(&mut library, 'a');
+        press(&mut library, '?');
+        press(&mut library, '/');
+        for key in "zym".chars() {
+            press(&mut library, key);
+        }
+        assert_eq!(library.query, "zym");
+        assert!(receive.pop().is_err());
+    }
+
     struct RemoveFolder(PathBuf);
     impl Drop for RemoveFolder {
         fn drop(&mut self) {
@@ -1260,6 +1824,49 @@ mod tests {
         library.poll_load(rate, &mut loads, &mut results);
         accepted
     }
+    #[test]
+    fn auto_grid_and_saved_timelines_load_independently() {
+        use breaking_hz::engine::{Engine, Grid};
+        let folder = std::env::temp_dir().join(format!("breaking-hz-grid-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let _cleanup = RemoveFolder(folder.clone());
+        let state = folder.join("state");
+        let audio = crate::tempo::rhythm(8000, 48, 125.35);
+        let mut wav = wav_header(audio.len() as u32 * 4);
+        for sample in audio.iter().flatten() {
+            wav.extend(((sample * 32767.) as i16).to_le_bytes());
+        }
+        std::fs::write(folder.join("Beat.wav"), &wav).unwrap();
+        let mut library = Library::open(folder).unwrap();
+        library.record_directory = Some(state.clone());
+        let path = record_path(&state, &wav);
+        let mut engine = Engine::local(Grid::new(8000));
+        assert!(install(&mut library, &mut engine, Deck::A, 8000));
+        assert!(engine.track_positions()[0].bpm_milli.abs_diff(125350) < 100);
+        assert!(!path.exists());
+
+        let prep = Prep {
+            bpm: 120000,
+            anchor: 0.25,
+            cue: Some(24.25),
+        };
+        let offsets = [0, 10, 20, 30, 40, 50, 60];
+        for drift in [&offsets[..], &[]] {
+            prep.save_record(&path, drift).unwrap();
+            assert!(install(&mut library, &mut engine, Deck::A, 8000));
+            let track = library.tracks[0].as_ref().unwrap();
+            assert!(track.prep == Some(prep));
+            assert_eq!(track.drift, drift);
+            // The curve consumes 801 input frames per 800 output frames.
+            let expected = if drift.is_empty() {
+                audio.len()
+            } else {
+                (audio.len() * 800).div_ceil(801)
+            };
+            assert_eq!(track.length, expected);
+        }
+    }
+
     #[test]
     fn suggestion_needs_confirmation_and_saved_grid_wins_on_both_decks() {
         use breaking_hz::engine::{Engine, Grid};
@@ -1449,7 +2056,7 @@ mod tests {
         assert!(row(1).contains("Grid Start 4.000s"));
         assert!(row(2).contains("Launch Cue 8.000s"));
         assert!(row(3).contains("Metronome On"));
-        assert!(row(4).contains('▄'));
+        assert!(row(4).contains('▀'));
         press(&mut library, &mut commands, KeyCode::Esc);
         assert!(matches!(receive.pop(), Ok(Command::Metronome(None))));
         press(&mut library, &mut commands, KeyCode::Char(';'));
@@ -1637,15 +2244,18 @@ mod tests {
             name: "Outgoing.wav".into(),
             length: outgoing.len(),
             wave: LocalWave::new(&outgoing, rate),
+            spectrum: None,
             prep: Some(Prep {
                 bpm: 120_000,
                 anchor: 0.0,
                 cue: None,
             }),
             saved_prep: None,
+            drift: vec![],
             suggestion: None,
             record: None,
             read_notice: String::new(),
+            bar_label: "Manual",
         });
         assert!(engine.load(Deck::A, &mut outgoing));
         engine.command(Command::Play(Deck::A));
@@ -1758,7 +2368,7 @@ mod tests {
             key(&mut library, &mut commands, code);
         }
         assert!(mixer.pop().is_err(), "help must consume mixer input");
-        for _ in 0..30 {
+        for _ in 0..100 {
             key(&mut library, &mut commands, KeyCode::Down);
         }
         assert!(show(&mut library, &mut compact, &engine).contains("Recover a blocked load"));

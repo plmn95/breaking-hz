@@ -55,6 +55,10 @@ impl Prep {
     }
 
     pub fn read(path: &Path) -> io::Result<Option<Self>> {
+        Ok(Self::read_record(path)?.map(|(prep, _)| prep))
+    }
+
+    pub fn read_record(path: &Path) -> io::Result<Option<(Self, Vec<i32>)>> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -62,7 +66,8 @@ impl Prep {
         };
         let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid prep record");
         let mut fields = text.split_whitespace();
-        if fields.next() != Some("v1") {
+        let version = fields.next();
+        if !matches!(version, Some("v1" | "v2")) {
             return Err(invalid());
         }
         let bpm = fields
@@ -84,13 +89,33 @@ impl Prep {
             ),
             None => return Err(invalid()),
         };
+        // v1 records always refer to the unmodified WAV. Only edits on
+        // drift-corrected audio need the eight-second offsets (milliseconds).
+        let mut offsets = Vec::new();
+        if version == Some("v2") {
+            for field in fields.by_ref() {
+                let value = field.parse::<i32>().map_err(|_| invalid())?;
+                if value.abs_diff(offsets.last().copied().unwrap_or(0)) > 35 {
+                    return Err(invalid());
+                }
+                offsets.push(value);
+            }
+            if offsets.len() < 5 {
+                return Err(invalid());
+            }
+        }
         if fields.next().is_some() {
             return Err(invalid());
         }
-        Ok(Some(Self { bpm, anchor, cue }))
+        Ok(Some((Self { bpm, anchor, cue }, offsets)))
     }
 
+    #[cfg(test)]
     pub fn save(self, path: &Path) -> io::Result<()> {
+        self.save_record(path, &[])
+    }
+
+    pub fn save_record(self, path: &Path, offsets: &[i32]) -> io::Result<()> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         let parent = path.parent().expect("prep path has a parent");
         std::fs::create_dir_all(parent)?;
@@ -101,9 +126,16 @@ impl Prep {
         ));
         let mut file = std::fs::File::create_new(&temp)?;
         let cue = self.cue.map_or_else(|| "-".into(), |cue| cue.to_string());
-        let result = writeln!(file, "v1 {} {} {cue}", self.bpm, self.anchor)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&temp, path));
+        let version = if offsets.is_empty() { "v1" } else { "v2" };
+        let result = (|| {
+            write!(file, "{version} {} {} {cue}", self.bpm, self.anchor)?;
+            for offset in offsets {
+                write!(file, " {offset}")?;
+            }
+            writeln!(file)
+        })()
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, path));
         if result.is_err() {
             let _ = std::fs::remove_file(temp);
         }
