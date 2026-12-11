@@ -1,6 +1,6 @@
 //! Frame-based transport shared by the device callback and offline tests.
 
-use crate::local::{Stereo, TrackPosition, Transport, TransportNotice};
+use crate::local::{LaunchCue, PreparedGrid, Stereo, TrackPosition, Transport, TransportNotice};
 
 pub const BPM: u32 = 120;
 pub const BEATS: usize = 4;
@@ -80,6 +80,9 @@ pub enum Command {
     Arm(Deck),
     Nudge(Deck, bool),
     SetGrid(Deck, u32, usize),
+    Prepare(Deck, PreparedGrid),
+    PrepTransport(Deck, Option<usize>),
+    Metronome(Option<Deck>),
     Stop,
 }
 
@@ -317,6 +320,15 @@ impl Engine {
 
     /// Swaps the new and old buffers so the caller can reclaim them off the audio thread.
     pub fn load(&mut self, deck: Deck, samples: &mut Vec<Stereo>) -> bool {
+        self.load_prepared(deck, samples, None)
+    }
+
+    pub fn load_prepared(
+        &mut self,
+        deck: Deck,
+        samples: &mut Vec<Stereo>,
+        grid: Option<PreparedGrid>,
+    ) -> bool {
         let Some(local) = &mut self.local else {
             return false;
         };
@@ -340,6 +352,9 @@ impl Engine {
         }
         let fader = local.replace(deck, samples);
         *channel = Channel::new(fader);
+        if let Some(grid) = grid {
+            local.grid(deck, grid);
+        }
         true
     }
 
@@ -384,7 +399,17 @@ impl Engine {
                 Command::Play(deck) => local.play(deck),
                 Command::Arm(deck) => local.arm(deck, self.grid.sample_rate),
                 Command::Nudge(deck, earlier) => local.nudge(deck, earlier, self.grid.sample_rate),
-                Command::SetGrid(deck, bpm, downbeat) => local.grid(deck, bpm, downbeat),
+                Command::SetGrid(deck, bpm, anchor) => local.grid(
+                    deck,
+                    PreparedGrid {
+                        bpm,
+                        anchor,
+                        cue: LaunchCue::GridStart,
+                    },
+                ),
+                Command::Prepare(deck, grid) => local.grid(deck, grid),
+                Command::PrepTransport(deck, seek) => local.prep_transport(deck, seek),
+                Command::Metronome(deck) => local.metronome(deck),
                 Command::Fader(deck, step) => step.apply(&mut self.channels[deck as usize].fader),
                 Command::BassEq(deck, step) => {
                     step.apply(&mut self.channels[deck as usize].bass_eq)
@@ -437,14 +462,14 @@ impl Engine {
             return [0.0; 2];
         }
 
-        let [a, b] = if let Some(local) = &mut self.local {
-            local.next()
+        let ([a, b], click) = if let Some(local) = &mut self.local {
+            local.next(self.grid.sample_rate)
         } else {
-            self.demo_inputs()
+            (self.demo_inputs(), 0.0)
         };
         let a = self.channels[0].process(a, self.mixer);
         let b = self.channels[1].process(b, self.mixer);
-        let mut sample = std::array::from_fn(|index| MIX_GAIN * (a[index] + b[index]));
+        let mut sample = std::array::from_fn(|index| MIX_GAIN * (a[index] + b[index] + click));
         if let Some(left) = &mut self.stop_left {
             *left -= 1;
             let gain = *left as f32 / self.grid.fade as f32;

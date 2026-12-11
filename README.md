@@ -82,7 +82,7 @@ Tracks play to the end and then stop.
 | D / L | Arm A / B to match the other deck on its next four-beat bar |
 | G / H | Nudge synced A earlier / later |
 | [ / ] | Nudge synced B earlier / later |
-| F / ; | Edit the BPM and cue for A / B |
+| F / ; | Open track prep for A / B |
 | Q/W, E/R | Adjust A's volume and low EQ |
 | U/I, O/P | Adjust B's volume and low EQ |
 | ? | Open help from playback or results |
@@ -90,20 +90,65 @@ Tracks play to the end and then stop.
 
 In help, use ↑ / ↓ to scroll and Esc or ? to return. Playback and armed
 launches continue while help is open. Esc returns from results to the mixer.
-Search and grid entry accept spaces, digits and punctuation, including ?.
-For a grid, enter BPM followed by the first downbeat's offset in seconds,
-for example `120 0.35`. Press Enter to save or Esc to leave the editor. The
-first downbeat doubles as the cue and defaults to frame zero. Loading leaves
-the track paused at frame zero. To start from an offset manually, cue before
-pressing Play.
+Search accepts spaces, digits and punctuation, including ?.
+
+### Prepare a track
+
+Load a WAV onto either deck, then press **F** for A or **;** for B from
+the mixer or browser. The prep view shows the waveform and the current
+playhead, Grid Start, Launch Cue, BPM, and metronome state.
+
+| Key | Action |
+| --- | --- |
+| ← / → | Seek backward / forward 10 ms |
+| ↑ / ↓ | Seek forward / backward one second |
+| PgUp / PgDn | Seek forward / backward ten seconds |
+| Home / End | Jump to the start / end |
+| Space | Play or pause |
+| − / + | Lower / raise the prep deck's fader |
+| G | Set Grid Start at the playhead |
+| T | Enter BPM, optionally followed by Grid Start in seconds |
+| , / . | Move Grid Start 10 ms earlier / later |
+| [ / ] | Move Grid Start one beat earlier / later |
+| C | Set Launch Cue to the nearest trusted bar |
+| X | Clear the explicit Launch Cue |
+| M | Toggle the metronome |
+| Y | Retry saving |
+| ? / Esc | Open Help / leave prep |
+
+Pause to place Grid Start precisely. For a first edit, the view uses 120 BPM
+and frame zero as defaults. Use **T** and enter a value such as `124.5` or
+`124.5 0.35`. Enter applies the edit and Esc closes the input. The metronome
+accents the first beat of each bar and switches off when you leave prep or
+open Help. Use the fader to hear the music with the click. Seek and
+play/pause are blocked during a queued launch, and you cannot seek or
+pause a deck while both decks play.
+
+For a metered intro, place Grid Start at its first trusted downbeat. Set
+Launch Cue there to include the intro, or seek to a later bar and press C
+to skip it. For a beatless intro, anchor the grid on the first clear
+downbeat. Cue selection and the metronome start at that anchor. Check the
+click against the music near Grid Start and again late in the track.
+
+Edits save automatically. The record follows identical WAV contents across
+names, decks, and restarts. On macOS, records are under
+`~/Library/Application Support/breaking-hz/prep`. On Linux, they are under
+`$XDG_STATE_HOME/breaking-hz/prep` or `~/.local/state/breaking-hz/prep`.
+If a save fails, check that the state directory is writable and press Y
+to retry. WAV files remain untouched.
 
 Set both grids and start the outgoing deck before arming the incoming one.
-The incoming deck starts at its first marked downbeat on the outgoing deck's
-next reachable bar and matches its effective BPM. Re-pitch changes playback
-speed and pitch together. During an intro the first marked downbeat is the
-first available bar. If the callback receives Arm on a bar's launch frame,
-it targets the following bar. Editing either grid while a launch is queued
-cancels the launch and displays a notice.
+The incoming deck starts at its saved Launch Cue on the outgoing deck's
+next reachable bar and matches its effective BPM. An unset Launch Cue
+uses Grid Start. If an edit puts a saved cue off the grid, seek and press
+C to reselect a bar, or press X to clear it. Direct Play starts from the
+current position, and the mixer Cue keys return the deck to Grid Start.
+
+Re-pitch changes playback speed and pitch together. During an intro the
+first marked downbeat is the first available bar. If the callback receives
+Arm on a bar's launch frame, it targets the following bar. Editing either
+grid or the saved cue while a launch is queued cancels the launch and
+displays a notice.
 
 The deck headers show effective BPM and label the reference, armed and
 synced decks. Each nudge briefly changes the synced deck's speed by 5% for
@@ -126,12 +171,12 @@ leaves its assigned deck untouched.
 
 ### Rehearse a three-track handoff
 
-1. Load a WAV into A with **1** and another into B with **2**. Set their
+1. Load a WAV into A with **1** and another into B with **2**. Prepare their
    grids with **F** and **;**. Start A, arm B with **L**, and bring B up
    with **I** once it starts on A's bar.
 2. While both play, search for the third WAV. Fade A down with **Q** until
    it reaches zero, then load the selected WAV onto A with **1**.
-3. Set C's grid and cue on A with **F**, arm A with **D**, and bring A up
+3. Prepare C's grid and launch cue on A with **F**, arm A with **D**, and bring A up
    with **W**. C starts on B's next bar and matches the tempo B carried
    from A. If the clicks or transients sit apart, nudge the synced deck
    earlier or later and listen after the rate settles.
@@ -150,7 +195,9 @@ also check stereo resampling and duration, sample-accurate bar launches,
 replacement protection, and outgoing audio through a three-track handoff.
 Fractional-tempo fixtures also verify Re-pitch click alignment across 32
 bars in both deck directions, nudge, cancellation and tempo carryover. The
-Linux and macOS pull-request jobs build the app and run the suite without
+prep tests also cover the compact view, cue restoration after reload at a
+different device rate, and metronome timing early and late. The Linux and
+macOS pull-request jobs build the app and run the suite without
 an audio device.
 
 For a live check, repeat the transition in Ghostty on macOS and Linux and in

@@ -548,3 +548,41 @@ fn replacing_a_muted_reference_preserves_the_synced_deck_mid_track() {
     assert!(engine.track_positions()[0].synced);
     assert_eq!(engine.track_positions()[0].bpm_milli, effective);
 }
+
+#[test]
+fn metronome_follows_the_trusted_grid_after_seeking_late() {
+    use breaking_hz::local::BeatGrid;
+
+    let rate = 8_000;
+    let bpm = 123_456;
+    let anchor = rate as usize * 7;
+    let grid = BeatGrid::new(rate, bpm, anchor);
+    let mut engine = Engine::local(Grid::new(rate));
+    assert!(engine.load(Deck::A, &mut vec![[0.0; 2]; rate as usize * 50]));
+    engine.command(Command::SetGrid(Deck::A, bpm, anchor));
+    engine.command(Command::Metronome(Some(Deck::A)));
+    engine.command(Command::Play(Deck::A));
+    assert!(
+        render(&mut engine, anchor)
+            .iter()
+            .all(|sample| *sample == [0.0; 2])
+    );
+
+    let early = render(&mut engine, 4);
+    assert_eq!(early[0], [0.0; 2]);
+    assert!(early[1][0] > 0.05, "accent must start on the grid anchor");
+
+    let late = grid.frame_at_beat(77) as usize;
+    engine.command(Command::PrepTransport(Deck::A, Some(late - 9)));
+    let click = render(&mut engine, 13);
+    assert!(click[..10].iter().all(|sample| *sample == [0.0; 2]));
+    assert!(
+        (0.04..0.06).contains(&click[10][0]),
+        "late unaccented click: {click:?}"
+    );
+
+    engine.command(Command::Metronome(None));
+    let next = grid.frame_at_beat(78) as usize;
+    engine.command(Command::PrepTransport(Deck::A, Some(next - 2)));
+    assert_eq!(render(&mut engine, 6), [[0.0; 2]; 6]);
+}
