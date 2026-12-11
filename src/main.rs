@@ -1,5 +1,6 @@
 mod library;
 mod local_wave;
+mod prep;
 mod ui;
 
 use std::error::Error;
@@ -14,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use breaking_hz::demo;
 use breaking_hz::engine::{ChannelStatus, Command, Deck, Engine, Grid, Snapshot};
-use breaking_hz::local::Stereo;
+use breaking_hz::local::{PreparedGrid, Stereo};
+
+type LoadRequest = (Deck, Vec<Stereo>, Option<PreparedGrid>);
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, I24, SampleFormat, SizedSample};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -42,7 +45,7 @@ struct LoadResult {
 
 struct AudioInputs {
     commands: Consumer<Command>,
-    loads: Consumer<(Deck, Vec<Stereo>)>,
+    loads: Consumer<LoadRequest>,
     results: Producer<LoadResult>,
 }
 
@@ -189,12 +192,12 @@ fn stream<T: SizedSample + FromSample<f32>>(
 
             // Reserve the return slot before taking ownership of either buffer.
             let load_result = if let Ok(slot) = inputs.results.write_chunk_uninit(1)
-                && let Ok((deck, mut buffer)) = inputs.loads.pop()
+                && let Ok((deck, mut buffer, prep)) = inputs.loads.pop()
             {
                 let positions = engine.track_positions();
                 let armed = positions[deck as usize].armed;
                 let drives_launch = positions[1 - deck as usize].armed;
-                let accepted = engine.load(deck, &mut buffer);
+                let accepted = engine.load_prepared(deck, &mut buffer, prep);
                 Some((
                     slot,
                     LoadResult {

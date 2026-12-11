@@ -217,6 +217,21 @@ impl BeatGrid {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum LaunchCue {
+    #[default]
+    GridStart,
+    Bar(u64),
+    Incompatible,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PreparedGrid {
+    pub bpm: u32,
+    pub anchor: usize,
+    pub cue: LaunchCue,
+}
+
 const FILTER_PHASES: usize = 32;
 const FILTER_RADIUS: usize = 96;
 const FILTER_TAPS: usize = FILTER_RADIUS * 2;
@@ -299,6 +314,34 @@ impl Nudge {
 }
 
 #[derive(Default)]
+struct PrepFade {
+    last: Stereo,
+    start: Stereo,
+    remaining: u32,
+    length: u32,
+}
+
+impl PrepFade {
+    fn restart(&mut self, rate: u32) {
+        self.start = self.last;
+        self.length = rate.div_ceil(200);
+        self.remaining = self.length;
+    }
+
+    fn render(&mut self, mut sample: Stereo) -> Stereo {
+        if self.remaining > 0 {
+            let weight = self.remaining as f32 / self.length as f32;
+            sample = std::array::from_fn(|channel| {
+                sample[channel] + (self.start[channel] - sample[channel]) * weight
+            });
+            self.remaining -= 1;
+        }
+        self.last = sample;
+        sample
+    }
+}
+
+#[derive(Default)]
 struct Track {
     samples: Vec<Stereo>,
     // Source frames in units of 1/native BPM (milli-BPM). Each output
@@ -312,6 +355,10 @@ struct Track {
     filter_band: Option<usize>,
     nudge_band: Option<usize>,
     first_sample: bool,
+    launch_cue: LaunchCue,
+    click_previous: Option<u64>,
+    click_left: u32,
+    prep_fade: PrepFade,
 }
 
 impl Track {
@@ -321,6 +368,51 @@ impl Track {
 
     fn cue(&self) -> u64 {
         self.downbeat as u64 * self.denominator()
+    }
+
+    fn launch_position(&self, rate: u32) -> Option<u64> {
+        let bar = match self.launch_cue {
+            LaunchCue::GridStart => 0,
+            LaunchCue::Bar(bar) => bar,
+            LaunchCue::Incompatible => return None,
+        };
+        let position = bar
+            .checked_mul(u64::from(rate) * 240_000)?
+            .checked_add(self.cue())?;
+        (position < self.end()).then_some(position)
+    }
+
+    fn click(&mut self, rate: u32) -> f32 {
+        if !self.playing || self.bpm_milli == 0 {
+            self.click_previous = None;
+            self.click_left = 0;
+            return 0.0;
+        }
+        let anchor = self.cue();
+        let beat = u64::from(rate) * 60_000;
+        let length = rate / 100;
+        let previous = self.click_previous.replace(self.cursor);
+        if self.cursor >= anchor {
+            let elapsed = self.cursor - anchor;
+            if previous.map_or(elapsed % beat < self.step(), |p| {
+                p < anchor || (p - anchor) / beat < elapsed / beat
+            }) {
+                self.click_left = length;
+            }
+        }
+        if self.click_left == 0 {
+            return 0.0;
+        }
+        let age = length - self.click_left;
+        let frequency = if (self.cursor.saturating_sub(anchor) / beat).is_multiple_of(4) {
+            1600.0
+        } else {
+            1000.0
+        };
+        let phase = std::f32::consts::TAU * frequency * age as f32 / rate as f32;
+        let sample = 0.16 * phase.sin() * self.click_left as f32 / length as f32;
+        self.click_left -= 1;
+        sample
     }
 
     fn end(&self) -> u64 {
@@ -378,13 +470,13 @@ impl Track {
         crossing < self.end()
     }
 
-    fn next(&mut self, filter: &RepitchFilter) -> Stereo {
+    fn next(&mut self, filter: &RepitchFilter, rate: u32) -> Stereo {
         if !self.playing {
-            return [0.0; 2];
+            return self.prep_fade.render([0.0; 2]);
         }
         let denominator = self.denominator();
         let position = if std::mem::take(&mut self.first_sample) {
-            self.cue()
+            self.launch_position(rate).expect("validated launch cue")
         } else {
             self.cursor
         };
@@ -419,7 +511,7 @@ impl Track {
         self.cursor = (self.cursor + step).min(self.end());
         self.playing = self.cursor < self.end();
         self.nudge.advance();
-        sample
+        self.prep_fade.render(sample)
     }
 }
 
@@ -439,6 +531,9 @@ pub enum TransportNotice {
     GridCancelled,
     NudgeCancelled,
     PlayCancelled,
+    BadLaunchCue,
+    PrepTransportBlocked,
+    InvalidGrid,
 }
 
 impl TransportNotice {
@@ -457,6 +552,9 @@ impl TransportNotice {
             11 => "Launch cancelled by grid edit",
             12 => "Nudge cancelled launch: track end",
             13 => "Launch cancelled by direct Play",
+            14 => "Cue off grid. Open Prep, press C",
+            15 => "Prep blocked by active mix/arm",
+            16 => "Grid outside track or BPM range",
             _ => return None,
         })
     }
@@ -467,6 +565,7 @@ pub(crate) struct Transport {
     launch: Option<(usize, u64)>,
     reference: Option<usize>,
     filter: RepitchFilter,
+    metronome: Option<Deck>,
     pub(crate) notice: Option<TransportNotice>,
 }
 
@@ -477,6 +576,7 @@ impl Transport {
             launch: None,
             reference: None,
             filter: RepitchFilter::new(),
+            metronome: None,
             notice: None,
         }
     }
@@ -521,6 +621,10 @@ impl Transport {
         track.playing = false;
         track.downbeat = 0;
         track.bpm_milli = 0;
+        track.launch_cue = LaunchCue::GridStart;
+        track.click_previous = None;
+        track.click_left = 0;
+        track.prep_fade = PrepFade::default();
         track.reset_rate();
         if self.reference == Some(deck as usize) {
             self.reference = None;
@@ -547,6 +651,7 @@ impl Transport {
         let track = &mut self.tracks[deck as usize];
         track.cursor = track.cue();
         track.playing = false;
+        track.prep_fade = PrepFade::default();
         track.reset_rate();
         self.launch = None;
         if self.reference == Some(deck as usize) {
@@ -554,21 +659,62 @@ impl Transport {
         }
     }
 
-    pub(crate) fn grid(&mut self, deck: Deck, bpm_milli: u32, downbeat: usize) {
+    pub(crate) fn grid(&mut self, deck: Deck, grid: PreparedGrid) {
         let track = &mut self.tracks[deck as usize];
-        if downbeat < track.samples.len()
-            && (20_000..=400_000).contains(&bpm_milli)
-            && (track.bpm_milli, track.downbeat) != (bpm_milli, downbeat)
-        {
-            track.cursor = ((u128::from(track.cursor) * u128::from(bpm_milli))
-                / u128::from(track.denominator())) as u64;
-            track.bpm_milli = bpm_milli;
-            track.downbeat = downbeat;
-            track.update_filter();
-            if self.launch.take().is_some() {
-                self.notice = Some(TransportNotice::GridCancelled);
-            }
+        let PreparedGrid { bpm, anchor, cue } = grid;
+        if anchor >= track.samples.len() || !(20_000..=400_000).contains(&bpm) {
+            self.notice = Some(TransportNotice::InvalidGrid);
+            return;
         }
+        if (bpm, anchor, cue) == (track.bpm_milli, track.downbeat, track.launch_cue) {
+            return;
+        }
+        track.cursor =
+            ((u128::from(track.cursor) * u128::from(bpm)) / u128::from(track.denominator())) as u64;
+        track.bpm_milli = bpm;
+        track.downbeat = anchor;
+        track.launch_cue = cue;
+        track.click_previous = None;
+        track.click_left = 0;
+        track.update_filter();
+        if self.launch.take().is_some() {
+            self.notice = Some(TransportNotice::GridCancelled);
+        }
+    }
+
+    pub(crate) fn prep_transport(&mut self, deck: Deck, seek: Option<usize>, rate: u32) {
+        let index = deck as usize;
+        if self.launch.is_some()
+            || (self.tracks[1 - index].playing && (self.tracks[index].playing || seek.is_none()))
+        {
+            self.notice = Some(TransportNotice::PrepTransportBlocked);
+            return;
+        }
+        let track = &mut self.tracks[index];
+        if track.samples.is_empty() {
+            return;
+        }
+        if track.playing || seek.is_none() {
+            track.prep_fade.restart(rate);
+        }
+        if let Some(frame) = seek {
+            track.cursor = frame.min(track.samples.len() - 1) as u64 * track.denominator();
+            track.click_previous = None;
+            track.click_left = 0;
+        } else if track.playing {
+            track.playing = false;
+        } else {
+            self.play(deck);
+        }
+    }
+
+    pub(crate) fn metronome(&mut self, deck: Option<Deck>) {
+        if let Some(deck) = deck {
+            let track = &mut self.tracks[deck as usize];
+            track.click_previous = None;
+            track.click_left = 0;
+        }
+        self.metronome = deck;
     }
 
     pub(crate) fn arm(&mut self, deck: Deck, rate: u32) {
@@ -582,6 +728,8 @@ impl Transport {
             [CueA, CueB][index]
         } else if track.bpm_milli == 0 {
             [NeedGridA, NeedGridB][index]
+        } else if track.launch_position(rate).is_none() {
+            BadLaunchCue
         } else if reference.samples.is_empty() {
             [LoadA, LoadB][1 - index]
         } else if reference.bpm_milli == 0 {
@@ -620,7 +768,7 @@ impl Transport {
         }
     }
 
-    pub(crate) fn next(&mut self) -> [Stereo; 2] {
+    pub(crate) fn next(&mut self, rate: u32) -> ([Stereo; 2], f32) {
         if let Some((incoming, target)) = self.launch
             && self.tracks[1 - incoming].cursor >= target
         {
@@ -630,7 +778,10 @@ impl Transport {
             let track = &mut self.tracks[incoming];
             // Render the marked cue first and carry sub-frame bar phase so
             // subsequent beats land on the same output frames as the reference.
-            track.cursor = track.cue() + overshoot;
+            let cue = track.launch_position(rate).expect("validated launch cue");
+            track.cursor = (cue + overshoot).min(track.end() - 1);
+            track.click_previous = cue.checked_sub(1);
+            track.prep_fade = PrepFade::default();
             track.first_sample = true;
             track.playing = true;
             track.matched_bpm = Some(bpm);
@@ -638,13 +789,16 @@ impl Transport {
             track.update_filter();
             self.launch = None;
         }
-        let audio = std::array::from_fn(|index| self.tracks[index].next(&self.filter));
+        let click = self
+            .metronome
+            .map_or(0.0, |deck| self.tracks[deck as usize].click(rate));
+        let audio = std::array::from_fn(|index| self.tracks[index].next(&self.filter, rate));
         if self
             .reference
             .is_some_and(|index| !self.tracks[index].playing)
         {
             self.reference = None;
         }
-        audio
+        (audio, click)
     }
 }

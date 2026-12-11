@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use breaking_hz::engine::{ChannelStatus, Command, Deck, Step};
-use breaking_hz::local::{BeatGrid, Stereo, TrackPosition, TransportNotice, read_wav};
+use breaking_hz::local::{BeatGrid, LaunchCue, Stereo, TrackPosition, TransportNotice, decode_wav};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -15,8 +15,9 @@ use ratatui::{DefaultTerminal, Frame};
 use rtrb::{Consumer, Producer};
 
 use crate::local_wave::LocalWave;
+use crate::prep::{Prep, record_directory, record_path};
 use crate::ui::mixer_line;
-use crate::{AudioState, LoadResult};
+use crate::{AudioState, LoadRequest, LoadResult};
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -38,7 +39,7 @@ const BINDINGS: [(Action, &str, [char; 2]); 10] = [
     (Action::Play, "Play", ['A', 'J']),
     (Action::Cue, "Cue", ['S', 'K']),
     (Action::Arm, "Arm", ['D', 'L']),
-    (Action::Grid, "Grid", ['F', ';']),
+    (Action::Grid, "Prep", ['F', ';']),
     (Action::Nudge(true), "Nudge earlier", ['G', '[']),
     (Action::Nudge(false), "Nudge later", ['H', ']']),
 ];
@@ -65,7 +66,10 @@ struct TrackView {
     name: String,
     length: usize,
     wave: LocalWave,
-    grid: Option<(u32, usize)>,
+    prep: Option<Prep>,
+    saved_prep: Option<Prep>,
+    record: Option<PathBuf>,
+    read_notice: String,
 }
 
 struct Prepared {
@@ -88,7 +92,14 @@ enum Focus {
     Playback,
     Results,
     Search,
-    Grid(Deck, String, bool),
+    Prep(PrepView),
+}
+
+struct PrepView {
+    deck: Deck,
+    from_results: bool,
+    input: Option<String>,
+    metronome: bool,
 }
 
 pub struct Library {
@@ -101,6 +112,8 @@ pub struct Library {
     loading: Option<Loading>,
     help_scroll: Option<u16>,
     notice: String,
+    positions: [TrackPosition; 2],
+    record_directory: Option<PathBuf>,
 }
 
 impl Library {
@@ -133,6 +146,8 @@ impl Library {
             loading: None,
             help_scroll: None,
             notice: String::new(),
+            positions: Default::default(),
+            record_directory: record_directory(),
         })
     }
 
@@ -142,7 +157,7 @@ impl Library {
         rate: u32,
         audio: &AudioState,
         mut commands: Producer<Command>,
-        mut loads: Producer<(Deck, Vec<Stereo>)>,
+        mut loads: Producer<LoadRequest>,
         mut results: Consumer<LoadResult>,
     ) -> Result<(), Box<dyn Error>> {
         loop {
@@ -158,7 +173,7 @@ impl Library {
                 3 => self.notice = "Lower A/B faders before cue".into(),
                 _ => {}
             }
-            self.poll_load(&mut loads, &mut results);
+            self.poll_load(rate, &mut loads, &mut results);
             if let Some(message) = TransportNotice::message(audio.transport_notice.swap(0, Relaxed))
             {
                 self.notice = message.into();
@@ -168,6 +183,7 @@ impl Library {
                 .tracks
                 .each_ref()
                 .map(|slot| TrackPosition::decode(slot.load(Relaxed)));
+            self.positions = positions;
             let channels = ChannelStatus::decode_pair(audio.channels.load(Relaxed));
             terminal.draw(|frame| self.draw(frame, rate, positions, channels))?;
             if event::poll(Duration::from_millis(20))?
@@ -245,40 +261,8 @@ impl Library {
                 self.selected = 0;
                 return false;
             }
-            Focus::Grid(deck, value, from_results) => {
-                let back = if *from_results {
-                    Focus::Results
-                } else {
-                    Focus::Playback
-                };
-                match key.code {
-                    KeyCode::Esc => {
-                        self.focus = back;
-                        self.notice.clear();
-                    }
-                    KeyCode::Backspace => {
-                        value.pop();
-                    }
-                    KeyCode::Char(c) => value.push(c),
-                    KeyCode::Enter => {
-                        let deck = *deck;
-                        let track = self.tracks[deck as usize]
-                            .as_mut()
-                            .expect("grid editor needs a track");
-                        if let Some((bpm, frame)) = parse_grid(value, rate, track.length) {
-                            if commands.push(Command::SetGrid(deck, bpm, frame)).is_ok() {
-                                track.grid = Some((bpm, frame));
-                                self.focus = back;
-                                self.notice.clear();
-                            } else {
-                                self.notice = "Tap dropped. Try again.".into();
-                            }
-                        } else {
-                            self.notice = "BPM 20–400; cue within track".into();
-                        }
-                    }
-                    _ => {}
-                }
+            Focus::Prep(_) => {
+                self.prep_key(key.code, rate, commands);
                 return false;
             }
             Focus::Results => match key.code {
@@ -333,15 +317,13 @@ impl Library {
             Action::Grid => {
                 if self.loading.as_ref().is_some_and(|load| load.deck == deck) {
                     self.notice = format!("{} is loading. Try again shortly", deck_name(deck));
-                } else if let Some(track) = &self.tracks[deck as usize] {
-                    let value = track.grid.map_or_else(String::new, |(bpm, frame)| {
-                        format!(
-                            "{} {:.9}",
-                            bpm as f64 / 1000.0,
-                            frame as f64 / f64::from(rate)
-                        )
+                } else if self.tracks[deck as usize].is_some() {
+                    self.focus = Focus::Prep(PrepView {
+                        deck,
+                        from_results: matches!(self.focus, Focus::Results),
+                        input: None,
+                        metronome: false,
                     });
-                    self.focus = Focus::Grid(deck, value, matches!(self.focus, Focus::Results));
                     self.notice.clear();
                 } else {
                     self.notice = format!("Load a WAV onto {} first", deck_name(deck));
@@ -353,6 +335,212 @@ impl Library {
             self.notice = "Tap dropped. Try again.".into();
         }
         false
+    }
+
+    fn prep_key(&mut self, code: KeyCode, rate: u32, commands: &mut Producer<Command>) {
+        let Focus::Prep(view) = &mut self.focus else {
+            return;
+        };
+        let deck = view.deck;
+        let index = deck as usize;
+        let track = self.tracks[index].as_mut().expect("prep needs a track");
+        let cursor = self.positions[index].cursor.min(track.length - 1);
+        let seconds = cursor as f64 / f64::from(rate);
+        let mut prep = track.prep.unwrap_or(Prep {
+            bpm: 120_000,
+            anchor: 0.0,
+            cue: None,
+        });
+        if let Some(input) = &mut view.input {
+            match code {
+                KeyCode::Esc => view.input = None,
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(c) => input.push(c),
+                KeyCode::Enter => {
+                    let mut fields = input.split_whitespace();
+                    let bpm = fields.next().and_then(|v| v.parse::<f64>().ok());
+                    let anchor = fields.next().map_or(Some(prep.anchor), |v| v.parse().ok());
+                    match (bpm, anchor, fields.next()) {
+                        (Some(bpm), Some(anchor), None) if (20.0..=400.0).contains(&bpm) => {
+                            prep.bpm = (bpm * 1000.0).round() as u32;
+                            prep.anchor = anchor;
+                            if Self::apply_prep(track, deck, prep, rate, commands, &mut self.notice)
+                            {
+                                view.input = None;
+                            }
+                        }
+                        _ => self.notice = "Enter BPM 20–400 [grid seconds]".into(),
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let command = match code {
+            KeyCode::Esc => {
+                if view.metronome && commands.push(Command::Metronome(None)).is_err() {
+                    self.notice = "Audio busy. Press Esc again.".into();
+                } else {
+                    self.focus = if view.from_results {
+                        Focus::Results
+                    } else {
+                        Focus::Playback
+                    };
+                }
+                return;
+            }
+            KeyCode::Char('?') => {
+                if view.metronome && commands.push(Command::Metronome(None)).is_err() {
+                    self.notice = "Audio busy. Press ? again.".into();
+                } else {
+                    view.metronome = false;
+                    self.help_scroll = Some(0);
+                }
+                return;
+            }
+            KeyCode::Char('t' | 'T') => {
+                view.input = Some(String::new());
+                return;
+            }
+            KeyCode::Char('m' | 'M') => {
+                if track.prep.is_none() {
+                    self.notice = "Set Grid Start or BPM first".into();
+                } else if commands
+                    .push(Command::Metronome((!view.metronome).then_some(deck)))
+                    .is_ok()
+                {
+                    view.metronome = !view.metronome;
+                } else {
+                    self.notice = "Audio busy. Try again.".into();
+                }
+                return;
+            }
+            KeyCode::Char(' ') => Some(Command::PrepTransport(deck, None)),
+            KeyCode::Char('+' | '=') => Some(Command::Fader(deck, Step::Up)),
+            KeyCode::Char('-') => Some(Command::Fader(deck, Step::Down)),
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => {
+                let step = (rate / 100) as usize;
+                let frame = match code {
+                    KeyCode::Left => cursor.saturating_sub(step),
+                    KeyCode::Right => cursor + step,
+                    KeyCode::Up => cursor + rate as usize,
+                    KeyCode::Down => cursor.saturating_sub(rate as usize),
+                    KeyCode::PageUp => cursor + 10 * rate as usize,
+                    KeyCode::PageDown => cursor.saturating_sub(10 * rate as usize),
+                    KeyCode::Home => 0,
+                    _ => track.length - 1,
+                };
+                Some(Command::PrepTransport(deck, Some(frame)))
+            }
+            KeyCode::Char('g' | 'G') => {
+                prep.anchor = seconds;
+                None
+            }
+            KeyCode::Char(',' | '.' | '[' | ']') => {
+                prep.anchor += match code {
+                    KeyCode::Char(',') => -0.01,
+                    KeyCode::Char('.') => 0.01,
+                    KeyCode::Char('[') => -prep.bar_seconds() / 4.0,
+                    _ => prep.bar_seconds() / 4.0,
+                };
+                None
+            }
+            KeyCode::Char('c' | 'C') => {
+                if track.prep.is_none() || cursor < Prep::frame(prep.anchor, rate) {
+                    self.notice = "Seek to a bar at/after Grid Start".into();
+                    return;
+                }
+                let bar = ((seconds - prep.anchor) / prep.bar_seconds())
+                    .round()
+                    .max(0.0);
+                prep.cue = Some(prep.anchor + bar * prep.bar_seconds());
+                if !prep
+                    .engine(rate, track.length)
+                    .is_some_and(|grid| matches!(grid.cue, LaunchCue::Bar(_)))
+                {
+                    self.notice = "Bar outside track. Seek earlier.".into();
+                    return;
+                }
+                None
+            }
+            KeyCode::Char('x' | 'X') if track.prep.is_some() => {
+                prep.cue = None;
+                None
+            }
+            KeyCode::Char('y' | 'Y') if track.prep.is_some() => {
+                if track.prep == track.saved_prep {
+                    self.notice = "No unsaved prep changes".into();
+                    return;
+                }
+                None
+            }
+            _ => return,
+        };
+        if let Some(command) = command {
+            if commands.push(command).is_err() {
+                self.notice = "Audio busy. Try again.".into();
+            }
+        } else {
+            Self::apply_prep(track, deck, prep, rate, commands, &mut self.notice);
+        }
+    }
+
+    fn apply_prep(
+        track: &mut TrackView,
+        deck: Deck,
+        prep: Prep,
+        rate: u32,
+        commands: &mut Producer<Command>,
+        notice: &mut String,
+    ) -> bool {
+        let Some(grid) = prep.engine(rate, track.length) else {
+            *notice = "Grid outside track or BPM range".into();
+            return false;
+        };
+        let current = track
+            .record
+            .as_deref()
+            .and_then(|path| match Prep::read(path) {
+                Ok(prep) => Some(prep),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Some(None),
+                Err(_) => None,
+            });
+        if current.is_some_and(|current| current != track.saved_prep) {
+            *notice = "Prep changed. Reload this track".into();
+            return false;
+        }
+        if commands.push(Command::Prepare(deck, grid)).is_err() {
+            *notice = "Audio busy. Try again.".into();
+            return false;
+        }
+        track.prep = Some(prep);
+        let saved = current.is_some()
+            && track
+                .record
+                .as_deref()
+                .is_some_and(|path| prep.save(path).is_ok());
+        if saved {
+            track.saved_prep = Some(prep);
+        }
+        *notice = if !saved {
+            "Save failed. Check folder. Y retry"
+        } else if grid.cue == LaunchCue::Incompatible {
+            "Cue off grid. Seek and press C"
+        } else {
+            "Prep saved"
+        }
+        .into();
+        true
     }
 
     fn cue_notice(deck: Deck) -> String {
@@ -371,16 +559,38 @@ impl Library {
         let path = entry.path.clone();
         let name = entry.name.clone();
         let worker_name = name.clone();
+        let directory = self.record_directory.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new().spawn(move || {
-            let prepared = read_wav(&path, rate).map(|samples| Prepared {
-                view: TrackView {
-                    name: worker_name,
-                    length: samples.len(),
-                    wave: LocalWave::new(&samples, rate),
-                    grid: None,
-                },
-                samples,
+            let prepared = std::fs::read(path).and_then(|bytes| {
+                let samples = decode_wav(&bytes, rate)?;
+                let record = directory
+                    .as_deref()
+                    .map(|directory| record_path(directory, &bytes));
+                let mut read_notice = String::new();
+                let saved_prep = record.as_deref().and_then(|path| match Prep::read(path) {
+                    Ok(prep) => prep,
+                    _ => {
+                        read_notice = "Saved prep unreadable. Open Prep".into();
+                        None
+                    }
+                });
+                let prep = saved_prep.filter(|prep| prep.engine(rate, samples.len()).is_some());
+                if prep != saved_prep {
+                    read_notice = "Saved prep unreadable. Open Prep".into();
+                }
+                Ok(Prepared {
+                    view: TrackView {
+                        name: worker_name,
+                        length: samples.len(),
+                        wave: LocalWave::new(&samples, rate),
+                        prep,
+                        saved_prep,
+                        record,
+                        read_notice,
+                    },
+                    samples,
+                })
             });
             let _ = sender.send(prepared);
         });
@@ -399,7 +609,8 @@ impl Library {
 
     fn poll_load(
         &mut self,
-        loads: &mut Producer<(Deck, Vec<Stereo>)>,
+        rate: u32,
+        loads: &mut Producer<LoadRequest>,
         results: &mut Consumer<LoadResult>,
     ) {
         let Some(mut load) = self.loading.take() else {
@@ -408,7 +619,11 @@ impl Library {
         let failure = match load.stage {
             LoadStage::Decoding(ref receiver) => match receiver.try_recv() {
                 Ok(Ok(prepared)) => {
-                    if loads.push((load.deck, prepared.samples)).is_ok() {
+                    let grid = prepared
+                        .view
+                        .prep
+                        .and_then(|prep| prep.engine(rate, prepared.view.length));
+                    if loads.push((load.deck, prepared.samples, grid)).is_ok() {
                         load.stage = LoadStage::Installing(prepared.view);
                         self.loading = Some(load);
                         return;
@@ -426,8 +641,12 @@ impl Library {
                 Ok(result) => {
                     drop(result.buffer);
                     if result.accepted {
+                        self.notice = if view.read_notice.is_empty() {
+                            format!("{} loaded {}", deck_name(load.deck), load.name)
+                        } else {
+                            view.read_notice.clone()
+                        };
                         self.tracks[load.deck as usize] = Some(view);
-                        self.notice = format!("{} loaded {}", deck_name(load.deck), load.name);
                         return;
                     }
                     if matches!(self.focus, Focus::Playback) && self.help_scroll.is_none() {
@@ -450,6 +669,75 @@ impl Library {
             },
         };
         self.notice = format!("{} load failed: {failure}", deck_name(load.deck));
+    }
+
+    fn draw_prep(&self, frame: &mut Frame, view: &PrepView, rate: u32, position: TrackPosition) {
+        let area = frame.area();
+        let track = self.tracks[view.deck as usize]
+            .as_ref()
+            .expect("prep track");
+        let color = [Color::Cyan, Color::Magenta][view.deck as usize];
+        let grid = track
+            .prep
+            .map(|prep| BeatGrid::new(rate, prep.bpm, Prep::frame(prep.anchor, rate)));
+        let anchor = track
+            .prep
+            .map_or("unset".into(), |prep| format!("{:.3}s", prep.anchor));
+        let cue = track
+            .prep
+            .and_then(|prep| prep.cue)
+            .map_or("unset".into(), |cue| {
+                let incompatible = track
+                    .prep
+                    .and_then(|prep| prep.engine(rate, track.length))
+                    .is_some_and(|grid| grid.cue == LaunchCue::Incompatible);
+                format!(
+                    "{cue:.3}s{}",
+                    if incompatible { " off grid: C" } else { "" }
+                )
+            });
+        let bpm = track.prep.map_or("unset".into(), |prep| {
+            (f64::from(prep.bpm) / 1000.0).to_string()
+        });
+        let mut lines = vec![
+            Line::from(format!("{} Prep · {}", deck_name(view.deck), track.name)),
+            Line::from(format!("Grid Start {anchor} · BPM {bpm}")),
+            Line::from(format!("Launch Cue {cue}")),
+            Line::from(format!(
+                "Metronome {} · {:.3}s {}",
+                if view.metronome { "On" } else { "Off" },
+                position.source_frame() / f64::from(rate),
+                if position.playing { "▶" } else { "■" }
+            )),
+        ];
+        lines.extend(track.wave.detail(
+            area.width,
+            f64::from(rate),
+            track.length,
+            position.source_frame(),
+            grid.as_ref(),
+            color,
+        ));
+        lines.push(
+            track
+                .wave
+                .overview(area.width, track.length, position.cursor, color),
+        );
+        if let Some(input) = &view.input {
+            lines.push(Line::from(input_line(
+                "BPM [seconds] > ",
+                input,
+                area.width,
+            )));
+            lines.push(Line::from("Enter Save   Esc Cancel"));
+        } else {
+            lines.push(Line::from("←→↑↓ Seek   Space Play/Pause   +/-"));
+            lines.push(Line::from("G Grid Start   T BPM   M Click"));
+            lines.push(Line::from("C Set Cue   X Clear   ? Help"));
+            lines.push(Line::from("Esc Back   , . / [ ] Move Grid"));
+        }
+        lines.push(Line::from(self.notice.as_str()));
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     fn draw_help(&mut self, frame: &mut Frame) {
@@ -491,10 +779,17 @@ impl Library {
             "Re-pitch matches tempo and changes".into(),
             "pitch. Nudge while synced.".into(),
             String::new(),
-            "Set a grid and cue".into(),
-            format!("{a_grid} edits A. {b_grid} edits B."),
-            "Type BPM and seconds: 120 0.35".into(),
-            "Enter saves. Esc goes back.".into(),
+            "Prepare a loaded track".into(),
+            format!("{a_grid} opens A. {b_grid} opens B."),
+            "←/→ seek 10 ms. ↑/↓ seek 1 s.".into(),
+            "PgUp/PgDn seek 10 s. Home/End jump.".into(),
+            "Space plays/pauses. +/- set level.".into(),
+            "T edits BPM and optional seconds.".into(),
+            "G sets Grid Start at the playhead.".into(),
+            ",/. move grid 10 ms. [/] move 1 beat".into(),
+            "C selects the nearest trusted bar.".into(),
+            "X clears the cue. Y retries save.".into(),
+            "M toggles the click. Esc exits.".into(),
             String::new(),
             "Recover a blocked load".into(),
             "Lower its fader to zero and wait".into(),
@@ -528,6 +823,10 @@ impl Library {
             return;
         }
 
+        if let Focus::Prep(view) = &self.focus {
+            self.draw_prep(frame, view, rate, positions[view.deck as usize]);
+            return;
+        }
         let browse = matches!(self.focus, Focus::Results | Focus::Search);
         let show_overview = area.height >= 14;
         let deck_height = 4 + u16::from(show_overview);
@@ -548,15 +847,7 @@ impl Library {
                 "Enter/Esc Results · Ctrl+C Quit".into(),
                 notice.clone(),
             ],
-            Focus::Grid(deck, value, _) => [
-                input_line(
-                    &format!("{} BPM seconds > ", deck_name(*deck)),
-                    value,
-                    area.width,
-                ),
-                "Enter Save Esc Back · Ctrl+C Quit".into(),
-                notice.clone(),
-            ],
+            Focus::Prep(_) => unreachable!(),
             Focus::Results => [
                 "↑↓ Pick track  1 Load A  2 Load B".into(),
                 "/ Search  Esc Back  ? Help".into(),
@@ -592,7 +883,7 @@ impl Library {
                 } else {
                     "Loaded"
                 };
-                let native_bpm = track.grid.map_or(0, |(bpm, _)| bpm);
+                let native_bpm = track.prep.map_or(0, |prep| prep.bpm);
                 let effective_bpm = if position.bpm_milli == 0 {
                     native_bpm
                 } else {
@@ -616,8 +907,8 @@ impl Library {
                     track.name
                 )));
                 let grid = track
-                    .grid
-                    .map(|(bpm, downbeat)| BeatGrid::new(rate, bpm, downbeat));
+                    .prep
+                    .map(|prep| BeatGrid::new(rate, prep.bpm, Prep::frame(prep.anchor, rate)));
                 lines.extend(track.wave.detail(
                     deck_area.width,
                     f64::from(rate) * speed,
@@ -708,18 +999,6 @@ fn deck_name(deck: Deck) -> &'static str {
     }
 }
 
-fn parse_grid(value: &str, rate: u32, length: usize) -> Option<(u32, usize)> {
-    let mut fields = value.split_whitespace();
-    let bpm: f64 = fields.next()?.parse().ok()?;
-    let time: f64 = fields.next()?.parse().ok()?;
-    let frame = (time * f64::from(rate)).round();
-    (fields.next().is_none()
-        && (20.0..=400.0).contains(&bpm)
-        && time >= 0.0
-        && frame < length as f64)
-        .then_some(((bpm * 1000.0).round() as u32, frame as usize))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,11 +1012,18 @@ mod tests {
         let mut samples = vec![[0.1, -0.1]; rate as usize * 16];
         samples[0][1] = -1.0; // A transient in the quiet intro.
         samples[12_000..60_000].fill([0.1, -0.9]);
-        let make_track = |name: &str, grid| TrackView {
+        let make_track = |name: &str, grid: Option<(u32, usize)>| TrackView {
             name: name.into(),
             length: samples.len(),
             wave: LocalWave::new(&samples, rate),
-            grid,
+            prep: grid.map(|(bpm, anchor)| Prep {
+                bpm,
+                anchor: anchor as f64 / f64::from(rate),
+                cue: None,
+            }),
+            saved_prep: None,
+            record: None,
+            read_notice: String::new(),
         };
         let mut library = Library {
             tracks: [
@@ -756,6 +1042,8 @@ mod tests {
             loading: None,
             help_scroll: None,
             notice: String::new(),
+            positions: Default::default(),
+            record_directory: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
         let mut display = |library: &mut Library, width, height, cursor, playing| {
@@ -812,7 +1100,11 @@ mod tests {
         assert_eq!(cue[(9, 8)].fg, Color::Magenta);
         check_grid(&cue, 5, 123_456, downbeat);
 
-        library.tracks[1].as_mut().unwrap().grid = Some((180_000, downbeat));
+        library.tracks[1].as_mut().unwrap().prep = Some(Prep {
+            bpm: 180_000,
+            anchor: downbeat as f64 / f64::from(rate),
+            cue: None,
+        });
         library.focus = Focus::Results;
         let cursor = downbeat + 4_000;
         let playing = display(&mut library, 36, 12, cursor, true);
@@ -863,6 +1155,200 @@ mod tests {
     }
 
     #[test]
+    fn prep_restores_after_restart_and_rename_at_a_new_device_rate() {
+        use breaking_hz::engine::{Engine, Grid};
+
+        let folder = std::env::temp_dir().join(format!("breaking-hz-prep-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        struct RemoveFolder(PathBuf);
+        impl Drop for RemoveFolder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RemoveFolder(folder.clone());
+        let state = folder.join("state");
+        let length = 8_000_u32 * 12 * 4;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + length).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend(8_000_u32.to_le_bytes());
+        wav.extend(32_000_u32.to_le_bytes());
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend(length.to_le_bytes());
+        wav.resize(44 + length as usize, 0);
+        let kick_seconds = [4, 6, 8];
+        for second in kick_seconds {
+            let frame = 44 + second * 8_000 * 4;
+            wav[frame..frame + 4].copy_from_slice(&[0, 64, 0, 64]);
+        }
+        let path = folder.join("Original.wav");
+        std::fs::write(&path, &wav).unwrap();
+
+        let install = |library: &mut Library, engine: &mut Engine, deck, rate| {
+            let (mut loads, mut requests) = RingBuffer::new(1);
+            let (mut replies, mut results) = RingBuffer::new(1);
+            library.begin_load(deck, rate);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let (deck, mut samples, grid) = loop {
+                library.poll_load(rate, &mut loads, &mut results);
+                if let Ok(request) = requests.pop() {
+                    break request;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let accepted = engine.load_prepared(deck, &mut samples, grid);
+            assert!(
+                replies
+                    .push(LoadResult {
+                        accepted,
+                        armed: false,
+                        drives_launch: false,
+                        buffer: samples,
+                    })
+                    .is_ok()
+            );
+            library.poll_load(rate, &mut loads, &mut results);
+            accepted
+        };
+        let mut library = Library::open(folder.clone()).unwrap();
+        library.record_directory = Some(state.clone());
+        let (mut commands, mut receive) = RingBuffer::new(4);
+        let mut engine = Engine::local(Grid::new(8_000));
+        assert!(install(&mut library, &mut engine, Deck::A, 8_000));
+        let press = |library: &mut Library, commands: &mut Producer<_>, code| {
+            library.key(KeyEvent::new(code, KeyModifiers::NONE), 8_000, commands);
+        };
+        press(&mut library, &mut commands, KeyCode::Char('f'));
+        for _ in 0..4 {
+            press(&mut library, &mut commands, KeyCode::Up);
+            engine.command(receive.pop().unwrap());
+            library.positions = engine.track_positions();
+        }
+        assert_eq!(library.positions[0].cursor, 32_000);
+        press(&mut library, &mut commands, KeyCode::Char('g'));
+        engine.command(receive.pop().unwrap());
+        assert!(install(&mut library, &mut engine, Deck::B, 8_000));
+        press(&mut library, &mut commands, KeyCode::Char('f'));
+        library.positions[0].cursor = 48_000;
+        press(&mut library, &mut commands, KeyCode::Char('c'));
+        engine.command(receive.pop().unwrap());
+        library.positions[0].cursor = 64_000;
+        press(&mut library, &mut commands, KeyCode::Char('c'));
+        engine.command(receive.pop().unwrap());
+        press(&mut library, &mut commands, KeyCode::Char('m'));
+        assert!(matches!(
+            receive.pop(),
+            Ok(Command::Metronome(Some(Deck::A)))
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
+        terminal
+            .draw(|frame| library.draw(frame, 8_000, library.positions, engine.channel_status()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..36).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        assert!(row(0).contains("A Prep"));
+        assert!(row(1).contains("Grid Start 4.000s"));
+        assert!(row(2).contains("Launch Cue 8.000s"));
+        assert!(row(3).contains("Metronome On"));
+        assert!(row(4).contains('▄'));
+        press(&mut library, &mut commands, KeyCode::Esc);
+        assert!(matches!(receive.pop(), Ok(Command::Metronome(None))));
+        press(&mut library, &mut commands, KeyCode::Char(';'));
+        library.positions[1].cursor = 48_000;
+        press(&mut library, &mut commands, KeyCode::Char('c'));
+        assert_eq!(library.notice, "Prep changed. Reload this track");
+        assert!(receive.pop().is_err());
+        press(&mut library, &mut commands, KeyCode::Char('y'));
+        assert_eq!(library.notice, "No unsaved prep changes");
+        assert!(receive.pop().is_err());
+        drop(library);
+
+        let renamed = folder.join("Renamed.wav");
+        std::fs::rename(path, &renamed).unwrap();
+        let rate = 16_000;
+        let mut library = Library::open(folder.clone()).unwrap();
+        library.record_directory = Some(state.clone());
+        let mut engine = Engine::local(Grid::new(rate));
+        let mut outgoing = vec![[0.25; 2]; rate as usize * 8];
+        assert!(engine.load(Deck::A, &mut outgoing));
+        engine.command(Command::SetGrid(Deck::A, 120_000, 0));
+        engine.command(Command::Play(Deck::A));
+        assert!(!install(&mut library, &mut engine, Deck::A, rate));
+        assert_eq!(engine.track_positions()[0].bpm_milli, 120_000);
+        assert!(install(&mut library, &mut engine, Deck::B, rate));
+        let restored = library.tracks[1].as_ref().unwrap().prep.unwrap();
+        assert_eq!((restored.anchor, restored.cue), (4.0, Some(8.0)));
+        engine.command(Command::Prepare(
+            Deck::B,
+            Prep {
+                anchor: 5.0,
+                ..restored
+            }
+            .engine(rate, rate as usize * 12)
+            .unwrap(),
+        ));
+        engine.command(Command::Arm(Deck::B));
+        assert!(!engine.track_positions()[1].armed);
+        assert!(engine.track_positions()[0].playing);
+        engine.command(Command::Prepare(
+            Deck::B,
+            restored.engine(rate, rate as usize * 12).unwrap(),
+        ));
+        engine.command(Command::Arm(Deck::B));
+        assert!(engine.track_positions()[1].armed);
+        engine.command(Command::PrepTransport(Deck::A, Some(rate as usize)));
+        assert_eq!(engine.track_positions()[0].cursor, 0);
+        for _ in 0..10 {
+            engine.command(Command::Fader(Deck::B, Step::Up));
+        }
+        engine.render_stereo(rate as usize * 2, |sample| assert_eq!(sample, [0.125; 2]));
+        engine.render_stereo(1, |sample| assert_eq!(sample, [0.375; 2]));
+        assert_eq!(engine.track_positions()[1].cursor, rate as usize * 8 + 1);
+        let original = std::fs::read(renamed).unwrap();
+        assert_eq!(original.len(), wav.len(), "WAV length changed");
+        assert_eq!(
+            original
+                .iter()
+                .zip(&wav)
+                .enumerate()
+                .find(|(_, (actual, expected))| actual != expected),
+            None,
+            "WAV contents changed (byte offset, actual, expected)"
+        );
+
+        let record = record_path(&state, &wav);
+        let explicit_zero = Prep {
+            bpm: 120_000,
+            anchor: 0.0,
+            cue: Some(0.0),
+        };
+        explicit_zero.save(&record).unwrap();
+        assert_eq!(Prep::read(&record).unwrap().unwrap().cue, Some(0.0));
+        assert!(matches!(
+            explicit_zero.engine(rate, rate as usize * 12).unwrap().cue,
+            LaunchCue::Bar(0)
+        ));
+
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap(); // Blocks both record reading and its atomic replacement.
+        let mut library = Library::open(folder).unwrap();
+        library.record_directory = Some(state);
+        let mut engine = Engine::local(Grid::new(8_000));
+        assert!(install(&mut library, &mut engine, Deck::A, 8_000));
+        assert!(library.notice.contains("Saved prep unreadable"));
+        assert_eq!(engine.track_positions()[0].bpm_milli, 0);
+        press(&mut library, &mut commands, KeyCode::Char('f'));
+        press(&mut library, &mut commands, KeyCode::Char('g'));
+        assert!(library.notice.contains("Y retry"));
+        engine.command(receive.pop().unwrap());
+        press(&mut library, &mut commands, KeyCode::Char(' '));
+        engine.command(receive.pop().unwrap());
+        assert!(engine.track_positions()[0].playing);
+    }
+
+    #[test]
     fn search_keeps_literal_digits_and_spaces_and_loads_from_result_focus() {
         let folder =
             std::env::temp_dir().join(format!("breaking-hz-browser-{}", std::process::id()));
@@ -882,6 +1368,7 @@ mod tests {
         std::fs::write(folder.join("Ignored.txt"), wav).unwrap();
 
         let mut library = Library::open(folder).unwrap();
+        library.record_directory = None;
         let (mut commands, mut mixer) = RingBuffer::new(1);
         let (mut loads, mut requests) = RingBuffer::new(1);
         let (mut replies, mut results) = RingBuffer::new(1);
@@ -939,7 +1426,7 @@ mod tests {
             |library: &mut Library, loads: &mut Producer<_>, results: &mut Consumer<_>| {
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 loop {
-                    library.poll_load(loads, results);
+                    library.poll_load(rate, loads, results);
                     if let Ok(request) = requests.pop() {
                         return request;
                     }
@@ -947,18 +1434,25 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             };
-        let (deck, mut buffer) = await_request(&mut library, &mut loads, &mut results);
+        let (deck, mut buffer, prep) = await_request(&mut library, &mut loads, &mut results);
         let mut engine = breaking_hz::engine::Engine::local(breaking_hz::engine::Grid::new(rate));
         let mut outgoing = vec![[0.25; 2]; rate as usize * 3];
         library.tracks[0] = Some(TrackView {
             name: "Outgoing.wav".into(),
             length: outgoing.len(),
             wave: LocalWave::new(&outgoing, rate),
-            grid: Some((120_000, 0)),
+            prep: Some(Prep {
+                bpm: 120_000,
+                anchor: 0.0,
+                cue: None,
+            }),
+            saved_prep: None,
+            record: None,
+            read_notice: String::new(),
         });
         assert!(engine.load(Deck::A, &mut outgoing));
         engine.command(Command::Play(Deck::A));
-        let accepted = engine.load(deck, &mut buffer);
+        let accepted = engine.load_prepared(deck, &mut buffer, prep);
         assert!(!accepted);
         key(&mut library, &mut commands, KeyCode::Char('?'));
         assert!(library.help_scroll.is_some());
@@ -972,7 +1466,7 @@ mod tests {
                 })
                 .is_ok()
         );
-        library.poll_load(&mut loads, &mut results);
+        library.poll_load(rate, &mut loads, &mut results);
         key(&mut library, &mut commands, KeyCode::Esc);
         assert!(matches!(library.focus, Focus::Playback));
         assert!(draw(&mut library, playing).contains("Lower A fader to 0 to load"));
@@ -983,10 +1477,10 @@ mod tests {
         assert!(draw(&mut library, playing).contains("Lower A fader to 0 to load"));
 
         key(&mut library, &mut commands, KeyCode::Char('2'));
-        let (deck, mut buffer) = await_request(&mut library, &mut loads, &mut results);
+        let (deck, mut buffer, prep) = await_request(&mut library, &mut loads, &mut results);
         assert!(deck == Deck::B);
         assert_eq!(buffer, [[0.25, -0.25]; 2]);
-        assert!(engine.load(deck, &mut buffer));
+        assert!(engine.load_prepared(deck, &mut buffer, prep));
         assert_eq!(engine.channel_status()[1].fader, 0);
         assert_eq!(engine.track_positions()[1].encode(), 0);
         let positions = engine.track_positions();
@@ -1000,7 +1494,7 @@ mod tests {
                 })
                 .is_ok()
         );
-        library.poll_load(&mut loads, &mut results);
+        library.poll_load(rate, &mut loads, &mut results);
         assert!(draw(&mut library, positions).contains("B Loaded 1s — BPM · C's 3rd ? Take.WAV"));
 
         let tap = |mixer: &mut Consumer<_>,
@@ -1115,8 +1609,12 @@ mod tests {
         assert_eq!(library.selected, 1);
         assert_eq!(library.query, "c's 3rd ?");
         key(&mut library, &mut commands, KeyCode::Char(';'));
+        key(&mut library, &mut commands, KeyCode::Char('t'));
         key(&mut library, &mut commands, KeyCode::Char('?'));
-        assert!(matches!(&library.focus, Focus::Grid(Deck::B, value, true) if value == "?"));
+        assert!(
+            matches!(&library.focus, Focus::Prep(PrepView { deck: Deck::B, input: Some(value), from_results: true, .. }) if value == "?")
+        );
+        key(&mut library, &mut commands, KeyCode::Esc);
         assert!(library.help_scroll.is_none());
         key(&mut library, &mut commands, KeyCode::Esc);
         assert!(matches!(library.focus, Focus::Results));
@@ -1139,7 +1637,7 @@ mod tests {
         key(&mut library, &mut commands, KeyCode::Char('1'));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while library.loading.is_some() {
-            library.poll_load(&mut loads, &mut results);
+            library.poll_load(rate, &mut loads, &mut results);
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
