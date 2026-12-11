@@ -419,6 +419,15 @@ impl Library {
                 view.input = Some(String::new());
                 return;
             }
+            KeyCode::Char('b' | 'B') => {
+                if let Some(bpm) = track.suggestion {
+                    view.input_anchor = track.prep.map_or(seconds, |prep| prep.anchor);
+                    view.input = Some(format_bpm(bpm));
+                } else {
+                    self.notice = "BPM undetermined. Press T".into();
+                }
+                return;
+            }
             KeyCode::Char('m' | 'M') => {
                 if track.prep.is_none() {
                     self.notice = "Set Grid Start or BPM first".into();
@@ -608,11 +617,7 @@ impl Library {
                         wave: LocalWave::new(&samples, rate),
                         prep,
                         saved_prep,
-                        suggestion: if prep.is_none() {
-                            crate::tempo::estimate(&samples, rate)
-                        } else {
-                            None
-                        },
+                        suggestion: crate::tempo::estimate(&samples, rate),
                         record,
                         read_notice,
                     },
@@ -767,7 +772,13 @@ impl Library {
         } else {
             lines.push(Line::from("←→↑↓ Seek   Space Play/Pause   +/-"));
             lines.push(Line::from("G Grid Start   T BPM   M Click"));
-            lines.push(Line::from("C Set Cue   X Clear   ? Help"));
+            let cue_keys = match (track.prep, track.suggestion) {
+                (Some(prep), Some(bpm)) if prep.bpm != bpm => {
+                    format!("C Cue X Clear B Use {} BPM ?", format_bpm(bpm))
+                }
+                _ => "C Set Cue   X Clear   ? Help".into(),
+            };
+            lines.push(Line::from(cue_keys));
             lines.push(Line::from("Esc Back   , . / [ ] Move Grid"));
         }
         lines.push(Line::from(self.notice.as_str()));
@@ -819,6 +830,7 @@ impl Library {
             "PgUp/PgDn seek 10 s. Home/End jump.".into(),
             "Space plays/pauses. +/- set level.".into(),
             "T BPM [seconds]. Enter confirms.".into(),
+            "B opens the detected BPM for review.".into(),
             "G sets Grid Start here. Confirm BPM.".into(),
             ",/. move grid 10 ms. [/] move 1 beat".into(),
             "C selects the nearest trusted bar.".into(),
@@ -1340,10 +1352,28 @@ mod tests {
         for deck in [Deck::A, Deck::B] {
             assert!(install(&mut library, &mut engine, deck, rate));
             let track = library.tracks[deck as usize].as_ref().unwrap();
-            assert!(track.suggestion.is_none());
+            assert_eq!(track.suggestion, Some(suggestion));
             assert!(track.prep == Some(saved));
             assert_eq!(engine.track_positions()[deck as usize].bpm_milli, saved.bpm);
         }
+        press(&mut library, KeyCode::Char(';'));
+        let prep_screen = screen(&mut library);
+        assert!(prep_screen.contains("Grid Start 0.500s · BPM 112.5"));
+        assert!(prep_screen.contains("X Clear"));
+        assert!(prep_screen.contains(&format!("B Use {} BPM", format_bpm(suggestion))));
+        press(&mut library, KeyCode::Char('b'));
+        assert!(
+            screen(&mut library).contains(&format!("BPM [seconds] > {}", format_bpm(suggestion)))
+        );
+        press(&mut library, KeyCode::Esc);
+        assert!(receive.pop().is_err());
+        assert!(Prep::read(&path).unwrap() == Some(saved));
+        press(&mut library, KeyCode::Char('b'));
+        press(&mut library, KeyCode::Enter);
+        engine.command(receive.pop().unwrap());
+        assert_eq!(engine.track_positions()[1].bpm_milli, suggestion);
+        let updated = Prep::read(&path).unwrap().unwrap();
+        assert_eq!((updated.anchor, updated.cue), (saved.anchor, saved.cue));
     }
 
     #[test]
