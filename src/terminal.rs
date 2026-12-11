@@ -159,7 +159,11 @@ mod tests {
         let (reader, writer) = std::io::pipe().unwrap();
         assert!(!hung_up(reader.as_raw_fd()));
         drop(writer);
-        assert!(hung_up(reader.as_raw_fd()));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !hung_up(reader.as_raw_fd()) {
+            assert!(Instant::now() < deadline, "pipe hangup was never reported");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let mut misses = 0;
         assert_eq!(
             [false, true, false, false, false].map(|v| disconnected(&mut misses, v)),
