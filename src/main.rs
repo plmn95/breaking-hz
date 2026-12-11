@@ -27,6 +27,7 @@ struct AudioState {
     channels: AtomicU64,
     tracks: [AtomicU64; 2],
     refused_cues: AtomicU64,
+    transport_notice: AtomicU64,
     failed: AtomicBool,
     stop: AtomicBool,
     drain_micros: AtomicU64,
@@ -35,6 +36,7 @@ struct AudioState {
 struct LoadResult {
     accepted: bool,
     armed: bool,
+    drives_launch: bool,
     buffer: Vec<Stereo>,
 }
 
@@ -179,6 +181,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     }
                 } else {
                     engine.command(command);
+                    if let Some(notice) = engine.take_transport_notice() {
+                        state.transport_notice.store(notice as u64, Relaxed);
+                    }
                 }
             }
 
@@ -186,13 +191,16 @@ fn stream<T: SizedSample + FromSample<f32>>(
             let load_result = if let Ok(slot) = inputs.results.write_chunk_uninit(1)
                 && let Ok((deck, mut buffer)) = inputs.loads.pop()
             {
-                let armed = engine.track_positions()[deck as usize].armed;
+                let positions = engine.track_positions();
+                let armed = positions[deck as usize].armed;
+                let drives_launch = positions[1 - deck as usize].armed;
                 let accepted = engine.load(deck, &mut buffer);
                 Some((
                     slot,
                     LoadResult {
                         accepted,
                         armed,
+                        drives_launch,
                         buffer,
                     },
                 ))

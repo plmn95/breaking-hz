@@ -73,22 +73,25 @@ impl LocalWave {
     pub fn detail(
         &self,
         width: u16,
-        rate: u32,
+        source_frames_per_second: f64,
         length: usize,
-        cursor: usize,
+        cursor: f64,
         grid: Option<&BeatGrid>,
         color: Color,
     ) -> [Line<'static>; 2] {
         let width = i64::from(width);
         let playhead = width / 4;
-        let window = i64::from(rate) * 4;
-        let boundary =
-            |column: i64| cursor as i64 + ((column - playhead) * window).div_euclid(width);
+        let window = source_frames_per_second * 4.0;
+        let boundary = |column: i64| {
+            (cursor + (column - playhead) as f64 * window / width as f64)
+                .floor()
+                .clamp(0.0, length as f64) as usize
+        };
         let mut wave = Line::default();
         let mut markers = Line::default();
         for column in 0..width {
-            let start = boundary(column).clamp(0, length as i64) as usize;
-            let end = boundary(column + 1).clamp(0, length as i64) as usize;
+            let start = boundary(column);
+            let end = boundary(column + 1);
             let style = Style::default().fg(color);
             let peak = if start < end {
                 self.peaks[start / self.frames_per_peak..end.div_ceil(self.frames_per_peak)]
