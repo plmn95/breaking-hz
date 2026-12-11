@@ -1,6 +1,6 @@
 //! Frame-based transport shared by the device callback and offline tests.
 
-use crate::local::{Stereo, TrackPosition, Transport};
+use crate::local::{Stereo, TrackPosition, Transport, TransportNotice};
 
 pub const BPM: u32 = 120;
 pub const BEATS: usize = 4;
@@ -78,6 +78,7 @@ pub enum Command {
     Play(Deck),
     Cue(Deck),
     Arm(Deck),
+    Nudge(Deck, bool),
     SetGrid(Deck, u32, usize),
     Stop,
 }
@@ -264,7 +265,7 @@ impl Engine {
     }
 
     pub fn local(grid: Grid) -> Self {
-        Self::with_sources(grid, Vec::new(), Vec::new(), Some(Transport::default()))
+        Self::with_sources(grid, Vec::new(), Vec::new(), Some(Transport::new()))
     }
 
     fn with_sources(grid: Grid, a: Vec<f32>, b: Vec<f32>, local: Option<Transport>) -> Self {
@@ -310,6 +311,10 @@ impl Engine {
             .map_or_else(Default::default, Transport::positions)
     }
 
+    pub fn take_transport_notice(&mut self) -> Option<TransportNotice> {
+        self.local.as_mut().and_then(|local| local.notice.take())
+    }
+
     /// Swaps the new and old buffers so the caller can reclaim them off the audio thread.
     pub fn load(&mut self, deck: Deck, samples: &mut Vec<Stereo>) -> bool {
         let Some(local) = &mut self.local else {
@@ -317,10 +322,12 @@ impl Engine {
         };
         let index = deck as usize;
         let channel = &mut self.channels[index];
-        let position = local.positions()[index];
+        let positions = local.positions();
+        let position = positions[index];
         if self.stop_left.is_some()
             || samples.is_empty()
             || position.armed
+            || positions[1 - index].armed
             || (position.playing && (channel.gain > 0.0 || channel.fader > 0))
             || (channel.gain > 0.0
                 && (channel.bass < 1.0 || channel.bass_eq < 100)
@@ -376,6 +383,7 @@ impl Engine {
             match command {
                 Command::Play(deck) => local.play(deck),
                 Command::Arm(deck) => local.arm(deck, self.grid.sample_rate),
+                Command::Nudge(deck, earlier) => local.nudge(deck, earlier, self.grid.sample_rate),
                 Command::SetGrid(deck, bpm, downbeat) => local.grid(deck, bpm, downbeat),
                 Command::Fader(deck, step) => step.apply(&mut self.channels[deck as usize].fader),
                 Command::BassEq(deck, step) => {

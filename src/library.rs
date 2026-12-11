@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use breaking_hz::engine::{ChannelStatus, Command, Deck, Step};
-use breaking_hz::local::{BeatGrid, Stereo, TrackPosition, read_wav};
+use breaking_hz::local::{BeatGrid, Stereo, TrackPosition, TransportNotice, read_wav};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -26,10 +26,11 @@ enum Action {
     Cue,
     Arm,
     Grid,
+    Nudge(bool),
 }
 
 // Each row supplies the keys for both decks in dispatch and on screen.
-const BINDINGS: [(Action, &str, [char; 2]); 8] = [
+const BINDINGS: [(Action, &str, [char; 2]); 10] = [
     (Action::Volume(Step::Down), "Volume down", ['Q', 'U']),
     (Action::Volume(Step::Up), "Volume up", ['W', 'I']),
     (Action::LowEq(Step::Down), "Low EQ down", ['E', 'O']),
@@ -38,6 +39,8 @@ const BINDINGS: [(Action, &str, [char; 2]); 8] = [
     (Action::Cue, "Cue", ['S', 'K']),
     (Action::Arm, "Arm", ['D', 'L']),
     (Action::Grid, "Grid", ['F', ';']),
+    (Action::Nudge(true), "Nudge earlier", ['G', '[']),
+    (Action::Nudge(false), "Nudge later", ['H', ']']),
 ];
 
 fn mixer_keys(index: usize, down: usize, up: usize) -> String {
@@ -45,7 +48,7 @@ fn mixer_keys(index: usize, down: usize, up: usize) -> String {
 }
 
 fn transport_keys(index: usize) -> String {
-    BINDINGS[4..]
+    BINDINGS[4..8]
         .iter()
         .map(|(_, label, keys)| format!("{} {label}", keys[index]))
         .collect::<Vec<_>>()
@@ -156,6 +159,10 @@ impl Library {
                 _ => {}
             }
             self.poll_load(&mut loads, &mut results);
+            if let Some(message) = TransportNotice::message(audio.transport_notice.swap(0, Relaxed))
+            {
+                self.notice = message.into();
+            }
             audio.snapshot.load(Acquire);
             let positions = audio
                 .tracks
@@ -322,6 +329,7 @@ impl Library {
             Action::Play => Command::Play(deck),
             Action::Cue => Command::Cue(deck),
             Action::Arm => Command::Arm(deck),
+            Action::Nudge(earlier) => Command::Nudge(deck, earlier),
             Action::Grid => {
                 if self.loading.as_ref().is_some_and(|load| load.deck == deck) {
                     self.notice = format!("{} is loading. Try again shortly", deck_name(deck));
@@ -427,6 +435,8 @@ impl Library {
                     }
                     self.notice = if result.armed {
                         format!("{} armed. Mute, cue, then load", deck_name(load.deck))
+                    } else if result.drives_launch {
+                        "Wait for the armed deck to start".into()
                     } else {
                         format!("Lower {} fader to 0 to load", deck_name(load.deck))
                     };
@@ -475,9 +485,11 @@ impl Library {
         lines.extend([
             String::new(),
             "Launch on the next bar".into(),
-            "Play the outgoing deck with a grid.".into(),
+            "Set both grids and play a deck.".into(),
             format!("Press {b_arm} for B or {a_arm} for A."),
             "Raise its fader after launch.".into(),
+            "Re-pitch matches tempo and changes".into(),
+            "pitch. Nudge while synced.".into(),
             String::new(),
             "Set a grid and cue".into(),
             format!("{a_grid} edits A. {b_grid} edits B."),
@@ -556,8 +568,8 @@ impl Library {
             ],
             Focus::Playback => [
                 "Tab Tracks / Find ? Help ^C Quit".into(),
-                format!("A  {}", transport_keys(0)),
-                format!("B  {}", transport_keys(1)),
+                format!("A {} G/H ±", transport_keys(0)),
+                format!("B {} [/] ±", transport_keys(1)),
             ],
         };
         frame.render_widget(Paragraph::new(hints.map(Line::from).to_vec()), header);
@@ -569,18 +581,36 @@ impl Library {
             if let Some(track) = &self.tracks[index] {
                 let status = if position.armed {
                     "Armed"
+                } else if position.reference && position.synced {
+                    "Ref Sync"
+                } else if position.reference {
+                    "Ref"
+                } else if position.synced {
+                    "Synced"
                 } else if position.playing {
                     "Playing"
                 } else {
                     "Loaded"
                 };
-                let remaining = track
-                    .length
-                    .saturating_sub(position.cursor)
-                    .div_ceil(rate as usize);
-                let bpm = track
-                    .grid
-                    .map_or_else(|| "—".into(), |(bpm, _)| (bpm as f64 / 1000.0).to_string());
+                let native_bpm = track.grid.map_or(0, |(bpm, _)| bpm);
+                let effective_bpm = if position.bpm_milli == 0 {
+                    native_bpm
+                } else {
+                    position.bpm_milli
+                };
+                let speed = if native_bpm == 0 {
+                    1.0
+                } else {
+                    f64::from(effective_bpm) / f64::from(native_bpm)
+                };
+                let remaining = (track.length.saturating_sub(position.cursor) as f64
+                    / (f64::from(rate) * speed))
+                    .ceil() as usize;
+                let bpm = if effective_bpm == 0 {
+                    "—".into()
+                } else {
+                    (f64::from(effective_bpm) / 1000.0).to_string()
+                };
                 lines.push(Line::from(format!(
                     "{label} {status} {remaining}s {bpm} BPM · {}",
                     track.name
@@ -590,9 +620,9 @@ impl Library {
                     .map(|(bpm, downbeat)| BeatGrid::new(rate, bpm, downbeat));
                 lines.extend(track.wave.detail(
                     deck_area.width,
-                    rate,
+                    f64::from(rate) * speed,
                     track.length,
-                    position.cursor,
+                    position.source_frame(),
                     grid.as_ref(),
                     color,
                 ));
@@ -735,7 +765,7 @@ mod tests {
                     let position = TrackPosition {
                         cursor,
                         playing,
-                        armed: false,
+                        ..Default::default()
                     };
                     library.draw(frame, rate, [position; 2], [ChannelStatus::default(); 2]);
                 })
@@ -919,7 +949,14 @@ mod tests {
             };
         let (deck, mut buffer) = await_request(&mut library, &mut loads, &mut results);
         let mut engine = breaking_hz::engine::Engine::local(breaking_hz::engine::Grid::new(rate));
-        assert!(engine.load(Deck::A, &mut vec![[0.25; 2]; rate as usize * 3]));
+        let mut outgoing = vec![[0.25; 2]; rate as usize * 3];
+        library.tracks[0] = Some(TrackView {
+            name: "Outgoing.wav".into(),
+            length: outgoing.len(),
+            wave: LocalWave::new(&outgoing, rate),
+            grid: Some((120_000, 0)),
+        });
+        assert!(engine.load(Deck::A, &mut outgoing));
         engine.command(Command::Play(Deck::A));
         let accepted = engine.load(deck, &mut buffer);
         assert!(!accepted);
@@ -930,6 +967,7 @@ mod tests {
                 .push(LoadResult {
                     accepted,
                     armed: false,
+                    drives_launch: false,
                     buffer
                 })
                 .is_ok()
@@ -957,6 +995,7 @@ mod tests {
                 .push(LoadResult {
                     accepted: true,
                     armed: false,
+                    drives_launch: false,
                     buffer: Vec::new()
                 })
                 .is_ok()
@@ -975,6 +1014,7 @@ mod tests {
             }
         };
         engine.command(Command::SetGrid(Deck::A, 120_000, 0));
+        engine.command(Command::SetGrid(Deck::B, 120_000, 0));
         for character in ['q', 'e', 'o', 'l'] {
             tap(
                 &mut mixer,
@@ -1056,6 +1096,12 @@ mod tests {
         );
         key(&mut library, &mut commands, KeyCode::Char('?'));
         assert!(matches!(library.focus, Focus::Playback));
+        let screen = show(&mut library, &mut compact, &engine);
+        assert!(screen.contains("A Ref"));
+        assert!(screen.contains("B Synced"));
+        assert!(screen.contains("120 BPM"));
+        assert!(screen.contains("G/H ±"));
+        assert!(screen.contains("[/] ±"));
         tap(
             &mut mixer,
             &mut library,

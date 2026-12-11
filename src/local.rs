@@ -151,21 +151,39 @@ fn downsample(
 #[derive(Clone, Copy, Default)]
 pub struct TrackPosition {
     pub cursor: usize,
+    pub fractional_frame: u8,
+    pub bpm_milli: u32,
     pub playing: bool,
     pub armed: bool,
+    pub synced: bool,
+    pub reference: bool,
 }
 
 impl TrackPosition {
     pub fn encode(self) -> u64 {
-        (self.cursor as u64) << 2 | u64::from(self.playing) | (u64::from(self.armed) << 1)
+        (self.cursor.min(u32::MAX as usize) as u64) << 32
+            | u64::from(self.fractional_frame) << 24
+            | u64::from(self.bpm_milli) << 4
+            | u64::from(self.reference) << 3
+            | u64::from(self.synced) << 2
+            | u64::from(self.armed) << 1
+            | u64::from(self.playing)
     }
 
     pub fn decode(word: u64) -> Self {
         Self {
-            cursor: (word >> 2) as usize,
-            playing: word & 1 != 0,
+            cursor: (word >> 32) as usize,
+            fractional_frame: (word >> 24) as u8,
+            bpm_milli: ((word >> 4) & 0x000f_ffff) as u32,
+            reference: word & 8 != 0,
+            synced: word & 4 != 0,
             armed: word & 2 != 0,
+            playing: word & 1 != 0,
         }
+    }
+
+    pub fn source_frame(self) -> f64 {
+        self.cursor as f64 + f64::from(self.fractional_frame) / 256.0
     }
 }
 
@@ -199,48 +217,264 @@ impl BeatGrid {
     }
 }
 
+const FILTER_PHASES: usize = 32;
+const FILTER_RADIUS: usize = 96;
+const FILTER_TAPS: usize = FILTER_RADIUS * 2;
+const FILTER_BANDS: usize = 36;
+const FILTER_BAND_RATIO: f64 = 1.095;
+
+struct RepitchFilter(Vec<[f32; FILTER_TAPS]>);
+
+impl RepitchFilter {
+    fn new() -> Self {
+        // Built before the stream starts. Each band covers speeds up to its
+        // upper edge, with a transition band below the output Nyquist limit.
+        let mut kernels = Vec::with_capacity(FILTER_BANDS * FILTER_PHASES);
+        for band in 1..=FILTER_BANDS {
+            let cutoff = 0.94 / FILTER_BAND_RATIO.powi(band as i32) - 0.012;
+            for phase in 0..FILTER_PHASES {
+                let fraction = phase as f64 / FILTER_PHASES as f64;
+                let mut taps = std::array::from_fn(|tap| {
+                    let distance = tap as f64 + 1.0 - FILTER_RADIUS as f64 - fraction;
+                    let width = distance / FILTER_RADIUS as f64;
+                    let angle = std::f64::consts::PI * cutoff * distance;
+                    let sinc = if angle == 0.0 {
+                        1.0
+                    } else {
+                        angle.sin() / angle
+                    };
+                    (sinc * (1.0 + (std::f64::consts::PI * width).cos())) as f32
+                });
+                let sum: f32 = taps.iter().sum();
+                taps.iter_mut().for_each(|tap| *tap /= sum);
+                kernels.push(taps);
+            }
+        }
+        Self(kernels)
+    }
+
+    fn band(speed: f64) -> usize {
+        ((speed.ln() / FILTER_BAND_RATIO.ln()).ceil() as usize)
+            .saturating_sub(1)
+            .min(FILTER_BANDS - 1)
+    }
+
+    fn sample(&self, samples: &[Stereo], frame: usize, fraction: f32, band: usize) -> Stereo {
+        let phase = (fraction * FILTER_PHASES as f32) as usize;
+        let taps = &self.0[band * FILTER_PHASES + phase];
+        let mut stereo = [0.0; 2];
+        for (index, &tap) in taps.iter().enumerate() {
+            let source = (frame + index + 1)
+                .saturating_sub(FILTER_RADIUS)
+                .min(samples.len() - 1);
+            stereo[0] += samples[source][0] * tap;
+            stereo[1] += samples[source][1] * tap;
+        }
+        stereo
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Nudge {
+    delta: i32,
+    frames: u32,
+}
+
 #[derive(Default)]
 struct Track {
     samples: Vec<Stereo>,
-    position: TrackPosition,
+    // Source frames in units of 1/native BPM (milli-BPM). Each output
+    // frame advances by effective milli-BPM, with no fractional truncation.
+    cursor: u64,
+    playing: bool,
     downbeat: usize,
     bpm_milli: u32,
+    matched_bpm: Option<u32>,
+    nudge: Nudge,
+    filter_band: usize,
+    nudge_band: usize,
+    first_sample: bool,
 }
 
 impl Track {
-    fn next_bar(&self, rate: u32) -> Option<usize> {
-        if !self.position.playing || self.bpm_milli == 0 {
-            return None;
-        }
-        let grid = BeatGrid::new(rate, self.bpm_milli, self.downbeat);
-        let beat = grid.beat_at_or_after(self.position.cursor + 1);
-        let target = grid.frame_at_beat(beat.div_ceil(4) * 4);
-        (target < self.samples.len() as u128).then_some(target as usize)
+    fn denominator(&self) -> u64 {
+        u64::from(self.bpm_milli.max(1))
     }
 
-    fn next(&mut self) -> Stereo {
-        if !self.position.playing {
+    fn cue(&self) -> u64 {
+        self.downbeat as u64 * self.denominator()
+    }
+
+    fn end(&self) -> u64 {
+        self.samples.len() as u64 * self.denominator()
+    }
+
+    fn bpm(&self) -> u32 {
+        self.matched_bpm.unwrap_or(self.bpm_milli)
+    }
+
+    fn step(&self) -> u64 {
+        u64::from(self.bpm().max(1).saturating_add_signed(self.nudge.delta))
+    }
+
+    fn update_filter(&mut self) {
+        self.filter_band = RepitchFilter::band(self.bpm() as f64 / self.denominator() as f64);
+        self.nudge_band = RepitchFilter::band(self.step() as f64 / self.denominator() as f64);
+    }
+
+    fn reset_rate(&mut self) {
+        self.matched_bpm = None;
+        self.nudge = Nudge::default();
+        self.first_sample = false;
+    }
+
+    fn next_bar(&self, rate: u32) -> Option<u64> {
+        let cue = self.cue();
+        let bar = u64::from(rate) * 240_000;
+        let target = if self.cursor < cue {
+            cue
+        } else {
+            cue + ((self.cursor - cue) / bar + 1) * bar
+        };
+        self.can_reach(target).then_some(target)
+    }
+
+    fn can_reach(&self, target: u64) -> bool {
+        let distance = target.saturating_sub(self.cursor);
+        let nudged_distance = u64::from(self.nudge.frames) * self.step();
+        let crossing = if distance <= nudged_distance {
+            self.cursor + distance.div_ceil(self.step()) * self.step()
+        } else {
+            let step = u64::from(self.bpm());
+            self.cursor + nudged_distance + (distance - nudged_distance).div_ceil(step) * step
+        };
+        crossing < self.end()
+    }
+
+    fn next(&mut self, filter: &RepitchFilter) -> Stereo {
+        if !self.playing {
             return [0.0; 2];
         }
-        let sample = self.samples[self.position.cursor];
-        self.position.cursor += 1;
-        self.position.playing = self.position.cursor < self.samples.len();
+        let denominator = self.denominator();
+        let position = if std::mem::take(&mut self.first_sample) {
+            self.cue()
+        } else {
+            self.cursor
+        };
+        let frame = (position / denominator) as usize;
+        let fraction = (position % denominator) as f32 / denominator as f32;
+        let step = self.step();
+        let sample = if step > denominator {
+            let band = if self.nudge.frames == 0 {
+                self.filter_band
+            } else {
+                self.nudge_band
+            };
+            filter.sample(&self.samples, frame, fraction, band)
+        } else if fraction == 0.0 {
+            self.samples[frame]
+        } else {
+            let next = self.samples[(frame + 1).min(self.samples.len() - 1)];
+            std::array::from_fn(|channel| {
+                let from = self.samples[frame][channel];
+                from + (next[channel] - from) * fraction
+            })
+        };
+        self.cursor = (self.cursor + step).min(self.end());
+        self.playing = self.cursor < self.end();
+        if self.nudge.frames > 0 {
+            self.nudge.frames -= 1;
+            if self.nudge.frames == 0 {
+                self.nudge.delta = 0;
+            }
+        }
         sample
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum TransportNotice {
+    NeedGridA = 1,
+    NeedGridB,
+    PlayA,
+    PlayB,
+    NoBarA,
+    NoBarB,
+    LoadA,
+    LoadB,
+    CueA,
+    CueB,
+    GridCancelled,
+    NudgeCancelled,
+    PlayCancelled,
+}
+
+impl TransportNotice {
+    pub fn message(code: u64) -> Option<&'static str> {
+        Some(match code {
+            1 => "Set A's grid (F) before arming",
+            2 => "Set B's grid (;) before arming",
+            3 => "Play reference A before arming",
+            4 => "Play reference B before arming",
+            5 => "A ends before its next bar",
+            6 => "B ends before its next bar",
+            7 => "Load deck A before arming",
+            8 => "Load deck B before arming",
+            9 => "Cue deck A before arming",
+            10 => "Cue deck B before arming",
+            11 => "Launch cancelled by grid edit",
+            12 => "Nudge cancelled launch: track end",
+            13 => "Launch cancelled by direct Play",
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) struct Transport {
     tracks: [Track; 2],
-    launch: Option<(usize, usize)>,
+    launch: Option<(usize, u64)>,
+    reference: Option<usize>,
+    filter: RepitchFilter,
+    pub(crate) notice: Option<TransportNotice>,
 }
 
 impl Transport {
+    pub(crate) fn new() -> Self {
+        Self {
+            tracks: Default::default(),
+            launch: None,
+            reference: None,
+            filter: RepitchFilter::new(),
+            notice: None,
+        }
+    }
+
     pub(crate) fn positions(&self) -> [TrackPosition; 2] {
+        let reference =
+            self.reference
+                .or_else(|| match self.tracks.each_ref().map(|track| track.playing) {
+                    [true, false] if self.tracks[0].bpm_milli != 0 => Some(0),
+                    [false, true] if self.tracks[1].bpm_milli != 0 => Some(1),
+                    _ => None,
+                });
         std::array::from_fn(|index| {
-            let mut position = self.tracks[index].position;
-            position.armed = self.launch.is_some_and(|(incoming, _)| incoming == index);
-            position
+            let track = &self.tracks[index];
+            let armed = self.launch.is_some_and(|(incoming, _)| incoming == index);
+            TrackPosition {
+                cursor: (track.cursor / track.denominator()) as usize,
+                fractional_frame: ((track.cursor % track.denominator()) * 256 / track.denominator())
+                    as u8,
+                bpm_milli: if armed {
+                    self.tracks[1 - index].bpm()
+                } else {
+                    track.bpm().saturating_add_signed(track.nudge.delta)
+                },
+                armed,
+                playing: track.playing,
+                synced: track.playing && track.matched_bpm.is_some(),
+                reference: reference == Some(index),
+            }
         })
     }
 
@@ -252,59 +486,133 @@ impl Transport {
         };
         let track = &mut self.tracks[deck as usize];
         std::mem::swap(&mut track.samples, samples);
-        track.position = TrackPosition::default();
+        track.cursor = 0;
+        track.playing = false;
         track.downbeat = 0;
         track.bpm_milli = 0;
-        self.launch = None;
+        track.reset_rate();
+        if self.reference == Some(deck as usize) {
+            self.reference = None;
+        }
         fader
     }
 
     pub(crate) fn play(&mut self, deck: Deck) {
-        let track = &mut self.tracks[deck as usize];
-        if !track.position.playing && !track.samples.is_empty() {
-            self.launch = None;
-            if track.position.cursor == track.samples.len() {
-                track.position.cursor = track.downbeat;
+        let index = deck as usize;
+        let track = &mut self.tracks[index];
+        if !track.playing && !track.samples.is_empty() {
+            if self.launch.take().is_some() {
+                self.notice = Some(TransportNotice::PlayCancelled);
             }
-            track.position.playing = true;
+            if track.cursor == track.end() {
+                track.cursor = track.cue();
+                track.reset_rate();
+            }
+            track.playing = true;
         }
     }
 
     pub(crate) fn cue(&mut self, deck: Deck) {
         let track = &mut self.tracks[deck as usize];
-        track.position.cursor = track.downbeat;
-        track.position.playing = false;
+        track.cursor = track.cue();
+        track.playing = false;
+        track.reset_rate();
         self.launch = None;
+        if self.reference == Some(deck as usize) {
+            self.reference = None;
+        }
     }
 
     pub(crate) fn grid(&mut self, deck: Deck, bpm_milli: u32, downbeat: usize) {
         let track = &mut self.tracks[deck as usize];
-        if downbeat < track.samples.len() && (20_000..=400_000).contains(&bpm_milli) {
+        if downbeat < track.samples.len()
+            && (20_000..=400_000).contains(&bpm_milli)
+            && (track.bpm_milli, track.downbeat) != (bpm_milli, downbeat)
+        {
+            track.cursor = ((u128::from(track.cursor) * u128::from(bpm_milli))
+                / u128::from(track.denominator())) as u64;
             track.bpm_milli = bpm_milli;
             track.downbeat = downbeat;
-            self.launch = None;
+            track.update_filter();
+            if self.launch.take().is_some() {
+                self.notice = Some(TransportNotice::GridCancelled);
+            }
         }
     }
 
     pub(crate) fn arm(&mut self, deck: Deck, rate: u32) {
+        use TransportNotice::*;
         let index = deck as usize;
         let track = &self.tracks[index];
-        if !track.samples.is_empty() && !track.position.playing {
-            self.launch = self.tracks[1 - index]
-                .next_bar(rate)
-                .map(|target| (index, target));
+        let reference = &self.tracks[1 - index];
+        let notice = if track.samples.is_empty() {
+            [LoadA, LoadB][index]
+        } else if track.playing {
+            [CueA, CueB][index]
+        } else if track.bpm_milli == 0 {
+            [NeedGridA, NeedGridB][index]
+        } else if reference.samples.is_empty() {
+            [LoadA, LoadB][1 - index]
+        } else if reference.bpm_milli == 0 {
+            [NeedGridA, NeedGridB][1 - index]
+        } else if !reference.playing {
+            [PlayA, PlayB][1 - index]
+        } else if let Some(target) = reference.next_bar(rate) {
+            self.reference = Some(1 - index);
+            self.launch = Some((index, target));
+            self.notice = None;
+            return;
+        } else {
+            [NoBarA, NoBarB][1 - index]
+        };
+        self.notice = Some(notice);
+    }
+
+    pub(crate) fn nudge(&mut self, deck: Deck, earlier: bool, rate: u32) {
+        let index = deck as usize;
+        let track = &mut self.tracks[index];
+        if track.playing && track.matched_bpm.is_some() {
+            let delta = (track.bpm() / 20) as i32;
+            track.nudge = Nudge {
+                delta: if earlier { delta } else { -delta },
+                frames: (rate / 10).max(1),
+            };
+            track.update_filter();
+            if self
+                .launch
+                .is_some_and(|(incoming, target)| incoming != index && !track.can_reach(target))
+            {
+                self.launch = None;
+                self.notice = Some(TransportNotice::NudgeCancelled);
+            }
         }
     }
 
     pub(crate) fn next(&mut self) -> [Stereo; 2] {
         if let Some((incoming, target)) = self.launch
-            && self.tracks[1 - incoming].position.cursor == target
+            && self.tracks[1 - incoming].cursor >= target
         {
+            let reference = &self.tracks[1 - incoming];
+            let overshoot = reference.cursor - target;
+            let (bpm, nudge) = (reference.bpm(), reference.nudge);
             let track = &mut self.tracks[incoming];
-            track.position.cursor = track.downbeat;
-            track.position.playing = true;
+            // Render the marked cue first and carry sub-frame bar phase so
+            // subsequent beats land on the same output frames as the reference.
+            track.cursor = track.cue() + overshoot;
+            track.first_sample = true;
+            track.playing = true;
+            track.matched_bpm = Some(bpm);
+            track.nudge = nudge;
+            track.update_filter();
             self.launch = None;
         }
-        [self.tracks[0].next(), self.tracks[1].next()]
+        let audio = std::array::from_fn(|index| self.tracks[index].next(&self.filter));
+        if self
+            .reference
+            .is_some_and(|index| !self.tracks[index].playing)
+        {
+            self.reference = None;
+        }
+        audio
     }
 }
