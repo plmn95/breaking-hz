@@ -93,6 +93,12 @@ the track paused at frame zero. To start from an offset manually, cue before
 pressing Play. Set a grid on the outgoing deck before arming the incoming
 one. The upcoming bar must fall within the outgoing track.
 
+Both decks show the same four-second waveform window. The highlighted
+playhead sits one quarter of the way across, leaving about three seconds
+of look-ahead. After you set a grid, `│` marks a beat and `┃` marks a
+bar start. At 14 rows or more, each deck also shows a full-track overview
+of average short-window peaks with its current position highlighted.
+
 The first successful load sets that deck's fader to 100. Later loads start
 at zero. A playing deck can be replaced once its fader has fully faded to
 zero. An unreadable or unsupported WAV leaves its assigned deck untouched.

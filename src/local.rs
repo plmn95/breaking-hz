@@ -169,6 +169,36 @@ impl TrackPosition {
     }
 }
 
+/// A manual grid starting at the first downbeat, in output-device frames.
+pub struct BeatGrid {
+    beat_numerator: u128,
+    bpm_milli: u128,
+    downbeat: usize,
+}
+
+impl BeatGrid {
+    pub fn new(rate: u32, bpm_milli: u32, downbeat: usize) -> Self {
+        Self {
+            beat_numerator: u128::from(rate) * 60_000,
+            bpm_milli: u128::from(bpm_milli),
+            downbeat,
+        }
+    }
+
+    pub fn frame_at_beat(&self, beat: u128) -> u128 {
+        self.downbeat as u128 + (beat * self.beat_numerator).div_ceil(self.bpm_milli)
+    }
+
+    pub fn beat_at_or_after(&self, frame: usize) -> u128 {
+        if frame <= self.downbeat {
+            return 0;
+        }
+        // Invert the ceiling by finding the first beat strictly after the prior frame.
+        let prior = (frame - self.downbeat - 1) as u128;
+        prior * self.bpm_milli / self.beat_numerator + 1
+    }
+}
+
 #[derive(Default)]
 struct Track {
     samples: Vec<Stereo>,
@@ -182,16 +212,9 @@ impl Track {
         if !self.position.playing || self.bpm_milli == 0 {
             return None;
         }
-        let cursor = self.position.cursor;
-        let span = u128::from(rate) * 240_000;
-        let bpm = u128::from(self.bpm_milli);
-        let target = if cursor < self.downbeat {
-            self.downbeat as u128
-        } else {
-            let elapsed = (cursor - self.downbeat) as u128;
-            let bar = elapsed * bpm / span + 1;
-            self.downbeat as u128 + (bar * span).div_ceil(bpm)
-        };
+        let grid = BeatGrid::new(rate, self.bpm_milli, self.downbeat);
+        let beat = grid.beat_at_or_after(self.position.cursor + 1);
+        let target = grid.frame_at_beat(beat.div_ceil(4) * 4);
         (target < self.samples.len() as u128).then_some(target as usize)
     }
 

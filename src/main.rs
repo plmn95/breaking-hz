@@ -1,4 +1,5 @@
 mod library;
+mod local_wave;
 mod ui;
 
 use std::error::Error;
