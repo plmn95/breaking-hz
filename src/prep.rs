@@ -1,8 +1,8 @@
+use crate::state::atomic_write;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use breaking_hz::local::{LaunchCue, PreparedGrid};
+use crate::local::{LaunchCue, PreparedGrid};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Prep {
@@ -116,44 +116,16 @@ impl Prep {
     }
 
     pub fn save_record(self, path: &Path, offsets: &[i32]) -> io::Result<()> {
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let parent = path.parent().expect("prep path has a parent");
-        std::fs::create_dir_all(parent)?;
-        let temp = parent.join(format!(
-            ".prep-{}-{}.tmp",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = std::fs::File::create_new(&temp)?;
         let cue = self.cue.map_or_else(|| "-".into(), |cue| cue.to_string());
         let version = if offsets.is_empty() { "v1" } else { "v2" };
-        let result = (|| {
+        atomic_write(path, |file| {
             write!(file, "{version} {} {} {cue}", self.bpm, self.anchor)?;
             for offset in offsets {
                 write!(file, " {offset}")?;
             }
             writeln!(file)
-        })()
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&temp, path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(temp);
-        }
-        result
+        })
     }
-}
-
-pub fn record_directory() -> Option<PathBuf> {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
-    let state = if cfg!(target_os = "macos") {
-        home()?.join("Library/Application Support")
-    } else {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| home().map(|path| path.join(".local/state")))?
-    };
-    Some(state.join("breaking-hz/prep"))
 }
 
 pub fn record_path(directory: &Path, bytes: &[u8]) -> PathBuf {

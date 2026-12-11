@@ -1,4 +1,4 @@
-use breaking_hz::local::Stereo;
+use crate::local::Stereo;
 
 pub fn detect(samples: &[Stereo], rate: u32) -> Option<(u32, f64, Vec<i32>)> {
     let mut bass = [0.0f32; 2];

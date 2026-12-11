@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use breaking_hz::engine::{ChannelStatus, Command, Deck, Step};
-use breaking_hz::local::{BeatGrid, LaunchCue, Stereo, TrackPosition, TransportNotice, decode_wav};
+use crate::engine::{ChannelStatus, Command, Deck, Step};
+use crate::local::{BeatGrid, LaunchCue, Stereo, TrackPosition, TransportNotice, decode_wav};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -18,13 +18,14 @@ use ratatui::{DefaultTerminal, Frame};
 use rtrb::{Consumer, Producer};
 
 use crate::VisualPoint;
+use crate::folders::{self, Entry, Jobs, Listing};
 use crate::live_pixels::{LiveLane, LivePixels, VisualHistory};
+use crate::local::LaunchTiming;
 use crate::local_wave::LocalWave;
 use crate::prep::{Prep, record_path};
 use crate::spectrum::{Palette, PrepPixels, Spectrum, Viewport};
 use crate::ui::mixer_line;
 use crate::{AudioState, LoadRequest, LoadResult};
-use breaking_hz::local::LaunchTiming;
 use cpal::traits::StreamTrait;
 
 #[derive(Clone, Copy)]
@@ -73,12 +74,6 @@ fn transport_keys(index: usize, position: TrackPosition) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-struct Entry {
-    path: PathBuf,
-    name: String,
-    search_name: String,
 }
 
 fn format_bpm(bpm: u32) -> String {
@@ -138,6 +133,11 @@ pub struct MixerChannels {
 }
 
 pub struct Library {
+    folder: Option<PathBuf>,
+    folder_state: Option<PathBuf>,
+    folder_notice: String,
+    scans: Jobs<Listing, 2>,
+    saves: Jobs<(), 1>,
     entries: Vec<Entry>,
     matches: Vec<usize>,
     query: String,
@@ -162,28 +162,31 @@ pub struct Library {
 }
 
 impl Library {
-    pub fn open(folder: PathBuf) -> std::io::Result<Self> {
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(folder)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-                && !entry.file_type()?.is_dir()
-            {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                entries.push(Entry {
-                    path,
-                    search_name: name.to_lowercase(),
-                    name,
-                });
-            }
-        }
-        entries.sort_by(|a, b| a.search_name.cmp(&b.search_name).then(a.path.cmp(&b.path)));
-        Ok(Self {
-            matches: (0..entries.len()).collect(),
-            entries,
+    pub fn launch(explicit: Option<PathBuf>) -> Self {
+        let mut library = Self::new(crate::state::state_directory());
+        let state = library.folder_state.clone();
+        library.scans.request(move || {
+            folders::initial(explicit, state.as_deref(), std::path::Path::new("."))
+        });
+        library
+    }
+
+    #[cfg(test)]
+    fn open(folder: PathBuf) -> std::io::Result<Self> {
+        let mut library = Self::new(None);
+        library.install_listing(folders::scan(folder)?);
+        Ok(library)
+    }
+
+    fn new(state: Option<PathBuf>) -> Self {
+        Self {
+            folder: None,
+            folder_state: state.as_ref().map(|root| root.join("last-folder")),
+            folder_notice: String::new(),
+            scans: Jobs::new(),
+            saves: Jobs::new(),
+            matches: Vec::new(),
+            entries: Vec::new(),
             query: String::new(),
             selected: 0,
             focus: Focus::Results,
@@ -192,7 +195,7 @@ impl Library {
             help_scroll: None,
             notice: String::new(),
             positions: Default::default(),
-            record_directory: crate::prep::record_directory(),
+            record_directory: state.map(|root| root.join("prep")),
             detail_pixels: true,
             detail_classic: false,
             live_pixels: true,
@@ -203,11 +206,79 @@ impl Library {
             launch_wait: 0,
             detail_page: true,
             detail_spectrum: true,
-        })
+        }
+    }
+
+    fn filter(&mut self) {
+        let query = self.query.to_lowercase();
+        self.matches = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| entry.search_name.contains(&query).then_some(i))
+            .collect();
+        self.selected = 0;
+    }
+
+    fn install_listing(&mut self, listing: Listing) {
+        let previous = self.folder.replace(listing.folder);
+        self.entries = listing.entries;
+        if previous.is_some() {
+            self.query.clear();
+        }
+        self.filter();
+        if let Some(child) = previous
+            && let Some(index) = self.entries.iter().position(|entry| entry.path == child)
+        {
+            self.selected = index;
+        }
+        self.folder_notice = listing.warning.into();
+    }
+
+    fn poll_folders(&mut self) {
+        if let Some(result) = self.scans.poll() {
+            match result {
+                Ok(mut listing) => {
+                    if let Some(path) = self.folder_state.clone() {
+                        let folder = listing.folder.clone();
+                        self.saves
+                            .request(move || folders::remember(&path, &folder));
+                    } else if listing.warning.is_empty() {
+                        listing.warning = "Cannot remember folder";
+                    }
+                    self.install_listing(listing);
+                }
+                Err(error) => self.folder_notice = format!("Cannot open folder: {}", error.kind()),
+            }
+        }
+        if let Some(Err(_)) = self.saves.poll()
+            && self.folder_notice.is_empty()
+        {
+            self.folder_notice = "Cannot remember folder".into();
+        }
+    }
+
+    fn keep_selection(&mut self) {
+        if self.folder.is_some() {
+            self.scans.cancel();
+            self.folder_notice.clear();
+        }
+    }
+
+    // Give the last accepted folder time to reach disk after audio and the
+    // terminal have shut down. Never wait for an outstanding directory scan.
+    pub fn finish_save(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.saves.pending() && Instant::now() < deadline {
+            if self.saves.poll().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     pub fn run(
-        mut self,
+        &mut self,
         terminal: &mut DefaultTerminal,
         rate: u32,
         audio: &AudioState,
@@ -250,6 +321,7 @@ impl Library {
                 3 => self.notice = "Lower A/B faders before cue".into(),
                 _ => {}
             }
+            self.poll_folders();
             self.poll_load(rate, &mut loads, &mut results);
             if let Some(message) = TransportNotice::message(audio.transport_notice.swap(0, Relaxed))
             {
@@ -548,14 +620,8 @@ impl Library {
                     }
                     _ => return false,
                 }
-                let query = self.query.to_lowercase();
-                self.matches = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, entry)| entry.search_name.contains(&query).then_some(i))
-                    .collect();
-                self.selected = 0;
+                self.keep_selection();
+                self.filter();
                 return false;
             }
             Focus::Prep(_) => {
@@ -567,11 +633,32 @@ impl Library {
                     self.focus = Focus::Search;
                     return false;
                 }
+                KeyCode::Enter => {
+                    if let Some(&index) = self.matches.get(self.selected)
+                        && self.entries[index].directory
+                    {
+                        let path = self.entries[index].path.clone();
+                        self.scans.request(move || folders::scan(path));
+                    }
+                    return false;
+                }
+                KeyCode::Backspace => {
+                    if let Some(parent) = self.folder.as_deref().and_then(|path| path.parent()) {
+                        let path = parent.to_owned();
+                        self.scans.request(move || folders::scan(path));
+                    } else if self.folder.is_none() {
+                        self.scans
+                            .request(|| folders::initial(None, None, std::path::Path::new(".")));
+                    }
+                    return false;
+                }
                 KeyCode::Up => {
+                    self.keep_selection();
                     self.selected = self.selected.saturating_sub(1);
                     return false;
                 }
                 KeyCode::Down => {
+                    self.keep_selection();
                     self.selected = (self.selected + 1).min(self.matches.len().saturating_sub(1));
                     return false;
                 }
@@ -944,7 +1031,12 @@ impl Library {
         let Some(&index) = self.matches.get(self.selected) else {
             return;
         };
+        self.keep_selection();
         let entry = &self.entries[index];
+        if entry.directory {
+            self.folder_notice = "Enter opens a folder".into();
+            return;
+        }
         let path = entry.path.clone();
         let name = entry.name.clone();
         let worker_name = name.clone();
@@ -1226,7 +1318,8 @@ impl Library {
             "Load a track",
             "Esc closes this help screen.",
             "Tab opens the track list.",
-            "↑↓ highlights a track.",
+            "↑↓ picks a folder or WAV.",
+            "Enter opens [DIR]. Backspace up.",
             "1 loads Deck A. 2 loads Deck B.",
             "/ searches. Enter shows matches.",
             "",
@@ -1347,21 +1440,43 @@ impl Library {
             LaunchTiming::Bar => "Bar",
             LaunchTiming::Beat => "Beat",
         };
+        let path = || {
+            self.folder.as_ref().map_or_else(String::new, |path| {
+                input_line("", &folders::display(path.as_os_str()), area.width)
+            })
+        };
+        let status = if self.scans.pending() {
+            "Opening folder…"
+        } else if !self.folder_notice.is_empty() {
+            &self.folder_notice
+        } else {
+            &notice
+        };
         let hints = match &self.focus {
             Focus::Search => [
                 input_line("Search > ", &self.query, area.width),
                 "Enter/Esc Results · Ctrl+C Quit".into(),
-                notice.clone(),
+                if status.is_empty() {
+                    path()
+                } else {
+                    status.into()
+                },
             ],
             Focus::Prep(_) => unreachable!(),
             Focus::Results => [
-                "↑↓ Pick track  1 Load A  2 Load B".into(),
-                "/ Search  Esc Back  ? Help".into(),
-                if notice.is_empty() {
-                    format!("Find > {}", self.query)
+                if status.is_empty() {
+                    "↑↓ Pick  1 Load A  2 Load B  ? Help".into()
                 } else {
-                    notice.clone()
+                    "↑↓ Enter Open BS Up /Find 1/2 Load ?".into()
                 },
+                if !status.is_empty() {
+                    status.into()
+                } else if !self.query.is_empty() {
+                    input_line("Enter Open BS Up / ", &self.query, area.width)
+                } else {
+                    "Enter Open Backspace Up /Find Tab".into()
+                },
+                path(),
             ],
             Focus::Playback => [
                 if area.width >= 69 {
@@ -1492,13 +1607,21 @@ impl Library {
             }
         } else {
             let results = footer;
-            let block = Block::bordered().title(format!(" WAVs ({}) ", self.matches.len()));
+            let empty = if self.scans.pending() {
+                "Scanning…"
+            } else if self.query.is_empty() {
+                "Empty · Backspace Up"
+            } else {
+                "No matches"
+            };
+            let block =
+                Block::bordered().title(format!(" Folders & WAVs ({}) ", self.matches.len()));
             let inner = block.inner(results);
             if results.height < 3 {
                 let selected = self
                     .matches
                     .get(self.selected)
-                    .map_or("No matches", |&i| self.entries[i].name.as_str());
+                    .map_or_else(|| empty.to_owned(), |&i| self.entries[i].label());
                 frame.render_widget(Paragraph::new(format!("> {selected}")), results);
                 return;
             }
@@ -1506,7 +1629,7 @@ impl Library {
             let visible = usize::from(inner.height);
             let start = self.selected.saturating_sub(visible.saturating_sub(1));
             let lines = if self.matches.is_empty() {
-                vec![Line::from("No matching WAVs")]
+                vec![Line::from(empty)]
             } else {
                 self.matches
                     .iter()
@@ -1514,7 +1637,7 @@ impl Library {
                     .skip(start)
                     .take(visible)
                     .map(|(row, &index)| {
-                        let line = Line::from(self.entries[index].name.as_str());
+                        let line = Line::from(self.entries[index].label());
                         if row == self.selected {
                             line.style(Style::default().add_modifier(Modifier::REVERSED))
                         } else {
@@ -1588,7 +1711,13 @@ mod tests {
                 Some(make_track("Intro.wav", Some((123_456, downbeat)))),
                 Some(make_track("Bass.wav", None)),
             ],
+            folder: Some("/music".into()),
+            folder_state: None,
+            folder_notice: String::new(),
+            scans: Jobs::new(),
+            saves: Jobs::new(),
             entries: vec![Entry {
+                directory: false,
                 path: "Bass.wav".into(),
                 name: "Bass.wav".into(),
                 search_name: "bass.wav".into(),
@@ -1677,6 +1806,8 @@ mod tests {
         let cursor = downbeat + 4_000;
         let playing = display(&mut library, 36, 12, cursor, true);
         assert!(row(&playing, 0).contains("1 Load A  2 Load B"));
+        assert!(row(&playing, 1).contains("Enter Open Backspace Up /Find Tab"));
+        assert!(row(&playing, 2).starts_with("/music"));
         assert!(row(&playing, 11).starts_with("> Bass.wav"));
         assert_eq!(playing[(9, 4)].symbol(), "█");
         assert_eq!(row(&playing, 4), row(&playing, 8));
@@ -1772,6 +1903,165 @@ mod tests {
         }
     }
 
+    fn sandbox(label: &str) -> RemoveFolder {
+        let path = std::env::temp_dir().join(format!("breaking-hz-{label}-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        RemoveFolder(path.canonicalize().unwrap())
+    }
+
+    fn settle(library: &mut Library) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while library.scans.pending() || library.saves.pending() {
+            assert!(Instant::now() < deadline);
+            library.poll_folders();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn launch_prefers_explicit_then_native_saved_path_then_current_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = sandbox("launch");
+        let file = root.0.join("state/last-folder");
+        let raw = root.0.join(std::ffi::OsStr::from_bytes(b"mix \xff\n"));
+        folders::remember(&file, &raw).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), raw.as_os_str().as_bytes());
+        std::fs::remove_file(&file).unwrap();
+        let saved = if cfg!(target_os = "linux") {
+            raw
+        } else {
+            root.0.join("mix 夜\n")
+        };
+        let explicit = root.0.join("other");
+        std::fs::create_dir(&saved).unwrap();
+        std::fs::create_dir(&explicit).unwrap();
+        let launch = |arg: Option<&str>| {
+            folders::initial(arg.map(PathBuf::from), Some(&file), &root.0).unwrap()
+        };
+        assert_eq!(launch(None).folder, root.0);
+        folders::remember(&file, &saved).unwrap();
+        assert_eq!(launch(Some("other")).folder, explicit);
+        assert_eq!(launch(None).folder, saved);
+        let fallback = launch(Some("missing"));
+        assert_eq!(fallback.folder, saved);
+        assert!(fallback.warning.contains("Requested"));
+        std::fs::remove_dir(&saved).unwrap();
+        let recovered = launch(None);
+        assert_eq!(recovered.folder, root.0);
+        assert!(recovered.warning.contains("Saved"));
+        std::fs::write(&file, b"relative").unwrap();
+        assert_eq!(launch(None).folder, root.0);
+    }
+
+    #[test]
+    fn open_empty_folder_restore_child_and_recover_from_failed_navigation() {
+        let root = sandbox("navigate");
+        let music = root.0.join("music");
+        let child = music.join("Z mixes");
+        std::fs::create_dir_all(&child).unwrap();
+        for n in 0..50 {
+            std::fs::write(music.join(format!("{n}.wav")), []).unwrap();
+        }
+        std::fs::write(music.join("bad\x1b[2J\n.wav"), []).unwrap();
+        std::fs::write(music.join("ignored.mp3"), []).unwrap();
+        let mut library = Library::open(music.clone()).unwrap();
+        let file = root.0.join("state/last-folder");
+        library.folder_state = Some(file.clone());
+        assert_eq!(library.entries.len(), 52);
+        assert!(!library.entries[50].name.contains(char::is_control));
+        let (mut commands, _) = RingBuffer::new(1);
+        let mut press = |lib: &mut Library, code| {
+            lib.key(KeyEvent::new(code, KeyModifiers::NONE), 8000, &mut commands);
+        };
+        press(&mut library, KeyCode::Char('/'));
+        press(&mut library, KeyCode::Char('z'));
+        press(&mut library, KeyCode::Enter);
+        assert_eq!(library.entries[library.matches[0]].label(), "[DIR] Z mixes");
+        press(&mut library, KeyCode::Char('1'));
+        assert!(library.loading.is_none());
+        press(&mut library, KeyCode::Enter);
+        settle(&mut library);
+        assert!(library.entries.is_empty() && library.query.is_empty());
+        assert_eq!(
+            folders::initial(None, Some(&file), &root.0).unwrap().folder,
+            child
+        );
+        press(&mut library, KeyCode::Backspace);
+        settle(&mut library);
+        assert_eq!(library.selected, 51);
+        std::fs::remove_dir(&child).unwrap();
+        press(&mut library, KeyCode::Enter);
+        settle(&mut library);
+        assert!(library.folder_notice.contains("Cannot open"));
+        assert_eq!(library.selected, 51);
+        assert_eq!(library.folder.as_ref(), Some(&music));
+        assert_eq!(
+            folders::initial(None, Some(&file), &root.0).unwrap().folder,
+            music
+        );
+    }
+
+    #[test]
+    fn late_scan_cannot_redirect_a_load_or_interrupt_playback() {
+        use crate::engine::{Engine, Grid};
+        let root = sandbox("switch");
+        let music = root.0.join("music");
+        let child = music.join("next");
+        std::fs::create_dir_all(&child).unwrap();
+        let mut wav = wav_header(32000);
+        wav.extend([0, 32, 0, 32].repeat(8000));
+        std::fs::write(music.join("a.wav"), wav).unwrap();
+        std::fs::write(child.join("a.wav"), b"broken").unwrap();
+        let mut lib = Library::open(music.clone()).unwrap();
+        lib.folder_state = Some(root.0.join("state/last-folder"));
+        let mut engine = Engine::local(Grid::new(8000));
+        assert!(install(&mut lib, &mut engine, Deck::A, 8000));
+        engine.render_stereo(64, |sample| assert_eq!(sample, [0.; 2]));
+        engine.command(Command::Play(Deck::A));
+        let (release, wait) = mpsc::channel();
+        lib.scans.request(move || {
+            wait.recv().unwrap();
+            folders::scan(music)
+        });
+        lib.poll_folders();
+        engine.render_stereo(256, |_| {});
+        let (mut commands, mut mixer) = RingBuffer::new(1);
+        let mut key = |code| {
+            lib.key(KeyEvent::new(code, KeyModifiers::NONE), 8000, &mut commands);
+        };
+        key(KeyCode::Tab);
+        key(KeyCode::Char('2'));
+        key(KeyCode::Tab);
+        key(KeyCode::Down);
+        key(KeyCode::Enter);
+        settle(&mut lib);
+        assert_eq!(lib.folder.as_ref(), Some(&child));
+        release.send(()).unwrap();
+        let (mut loads, mut requests) = RingBuffer::new(1);
+        let (_, mut results) = RingBuffer::new(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lib.scans.busy() {
+            assert!(Instant::now() < deadline);
+            lib.poll_folders();
+            std::thread::yield_now();
+        }
+        loop {
+            lib.poll_load(8000, &mut loads, &mut results);
+            if let Ok((deck, samples, _)) = requests.pop() {
+                assert!(deck == Deck::B);
+                assert_eq!(samples.len(), 8000);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(mixer.pop().is_err());
+        engine.render_stereo(64, |sample| assert!(sample[0] > 0.1));
+        assert_eq!(engine.track_positions()[0].cursor, 320);
+        assert_eq!(lib.folder.as_ref(), Some(&child));
+        assert!(lib.tracks[0].is_some());
+    }
+
     fn wav_header(length: u32) -> Vec<u8> {
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + length).to_le_bytes());
@@ -1784,7 +2074,7 @@ mod tests {
     }
     fn install(
         library: &mut Library,
-        engine: &mut breaking_hz::engine::Engine,
+        engine: &mut crate::engine::Engine,
         deck: Deck,
         rate: u32,
     ) -> bool {
@@ -1792,10 +2082,10 @@ mod tests {
     }
     fn install_while(
         library: &mut Library,
-        engine: &mut breaking_hz::engine::Engine,
+        engine: &mut crate::engine::Engine,
         deck: Deck,
         rate: u32,
-        mut render: impl FnMut(&mut breaking_hz::engine::Engine),
+        mut render: impl FnMut(&mut crate::engine::Engine),
     ) -> bool {
         let (mut loads, mut requests) = RingBuffer::new(1);
         let (mut replies, mut results) = RingBuffer::new(1);
@@ -1826,7 +2116,7 @@ mod tests {
     }
     #[test]
     fn auto_grid_and_saved_timelines_load_independently() {
-        use breaking_hz::engine::{Engine, Grid};
+        use crate::engine::{Engine, Grid};
         let folder = std::env::temp_dir().join(format!("breaking-hz-grid-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
         let _cleanup = RemoveFolder(folder.clone());
@@ -1869,7 +2159,7 @@ mod tests {
 
     #[test]
     fn suggestion_needs_confirmation_and_saved_grid_wins_on_both_decks() {
-        use breaking_hz::engine::{Engine, Grid};
+        use crate::engine::{Engine, Grid};
         let folder = std::env::temp_dir().join(format!("breaking-hz-tempo-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
         let _cleanup = RemoveFolder(folder.clone());
@@ -1985,7 +2275,7 @@ mod tests {
 
     #[test]
     fn prep_restores_after_restart_and_rename_at_a_new_device_rate() {
-        use breaking_hz::engine::{Engine, Grid};
+        use crate::engine::{Engine, Grid};
 
         let folder = std::env::temp_dir().join(format!("breaking-hz-prep-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
@@ -2238,7 +2528,7 @@ mod tests {
                 }
             };
         let (deck, mut buffer, prep) = await_request(&mut library, &mut loads, &mut results);
-        let mut engine = breaking_hz::engine::Engine::local(breaking_hz::engine::Grid::new(rate));
+        let mut engine = crate::engine::Engine::local(crate::engine::Grid::new(rate));
         let mut outgoing = vec![[0.25; 2]; rate as usize * 3];
         library.tracks[0] = Some(TrackView {
             name: "Outgoing.wav".into(),
@@ -2307,7 +2597,7 @@ mod tests {
         let tap = |mixer: &mut Consumer<_>,
                    library: &mut Library,
                    commands: &mut Producer<_>,
-                   engine: &mut breaking_hz::engine::Engine,
+                   engine: &mut crate::engine::Engine,
                    code| {
             key(library, commands, code);
             if let Ok(command) = mixer.pop() {
@@ -2335,7 +2625,7 @@ mod tests {
         let mut compact = Terminal::new(TestBackend::new(36, 12)).unwrap();
         let show = |library: &mut Library,
                     terminal: &mut Terminal<TestBackend>,
-                    engine: &breaking_hz::engine::Engine| {
+                    engine: &crate::engine::Engine| {
             terminal
                 .draw(|frame| {
                     library.draw(
