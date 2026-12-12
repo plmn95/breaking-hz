@@ -7,6 +7,12 @@ const DECK: [Color; 2] = [Rgb(39, 233, 255), Rgb(255, 91, 181)];
 pub(super) const HELP: &[&str] = &[
     "Playground   T returns to mixer",
     "Space starts or pauses both.",
+    "D trades highs. F trades mids.",
+    "Try D over A’s kick, F offbeat,",
+    "then F again on the snare.",
+    "L loops it. Enter exits to Smart.",
+    "Quiet band? Check trims or wait.",
+    "X also controls trade echoes.",
     "Enter Smart finish within 8 bars.",
     "Enter locks the timing. Repeating",
     "it leaves the finish in place.",
@@ -58,6 +64,8 @@ pub(super) fn command(key: KeyCode) -> Option<Command> {
         Enter => Command::Transition(Pace::Smart),
         Char('j' | 'J') => Command::Transition(Pace::Journey),
         Char('k' | 'K') => Command::Transition(Pace::Quick),
+        Char('d' | 'D') => Command::TradeHighs,
+        Char('f' | 'F') => Command::TradeMids,
         Char('h' | 'H') => Command::Hold,
         Char('l' | 'L') => Command::LoopMix,
         Char('x' | 'X') => Command::AutoEcho,
@@ -337,26 +345,48 @@ impl Scene {
             };
             status.push(Span::raw(format!("   {choices}  3 Manual")));
         }
-        lines.push(Line::from(status));
+        let notice = match data >> 56 {
+            1 if transport == "PAUSE" => "D/F paused · Space to play",
+            2 if finishing => "D/F locked · H to hold first",
+            3 => "A mids quiet · F skipped",
+            4 => "B mids quiet · F skipped",
+            5 => "A highs quiet · D skipped",
+            6 => "B highs quiet · D skipped",
+            _ => "",
+        };
+        if !notice.is_empty() && mode < 2 && transport != "END" {
+            lines.push(Line::styled(notice, Style::new().fg(AMBER).bold()));
+        } else {
+            lines.push(Line::from(status));
+        }
+        let lead = |shift: usize| {
+            let percent = (data >> shift) & 255;
+            let i = usize::from(percent >= 50);
+            Span::styled(if percent == 50 { "=" } else { ["A", "B"][i] }, DECK[i])
+        };
         if layout.is_some() {
             let n = usize::from((area.width - 32) / 3).min(30);
             let mut bars = vec![Span::styled(" A ", DECK[0])];
-            for (i, key) in [" LOW ", " MID ", " HIGH "].into_iter().enumerate() {
+            for (i, key) in [" LOW ", " F MID ", " D HIGH "].into_iter().enumerate() {
                 let share = ((data >> (8 * i)) & 255).min(100) as usize;
                 let pink = (n * share + 50) / 100;
                 bars.push(Span::raw(key));
+                bars.push(lead(8 * i));
                 bars.push(Span::styled("━".repeat(n - pink), DECK[0]));
                 bars.push(Span::styled("━".repeat(pink), DECK[1]));
             }
             bars.push(Span::styled(" B ", DECK[1]));
             lines.push(Line::from(bars));
         } else {
-            lines.push(Line::from(format!(
-                "B% Low {:3}  ↔ Mid {:3}  ↕ High {:3}",
-                data & 255,
-                data >> 8 & 255,
-                data >> 16 & 255
-            )));
+            lines.push(Line::from(vec![
+                Span::raw("B% Low "),
+                lead(0),
+                Span::raw(format!("{:3} F Mid ", data & 255)),
+                lead(8),
+                Span::raw(format!("{:3} D High ", data >> 8 & 255)),
+                lead(16),
+                Span::raw(format!("{:3}", data >> 16 & 255)),
+            ]));
         }
         let index = (data >> 52 & 3) as usize;
         let kind = GESTURES[index];

@@ -83,6 +83,8 @@ pub enum Command {
     Blend,
     Steer(bool),
     Highs(bool),
+    TradeHighs,
+    TradeMids,
     SwapBass,
     Capture { displayed_frame: u64 },
     Halve,
@@ -474,6 +476,7 @@ impl Engine {
             if d.exiting || (d.frame == d.end && command != Command::Playground) {
                 return;
             }
+            d.dismiss_trade_notice();
             match command {
                 Command::Playground => {
                     d.running = false;
@@ -491,6 +494,10 @@ impl Engine {
                 }
                 Command::LoopMix => d.loop_mix(),
                 Command::Transition(pace) => d.commit(self.local.as_ref().unwrap(), pace),
+                Command::TradeHighs | Command::TradeMids => {
+                    let band = if command == Command::TradeHighs { 2 } else { 1 };
+                    d.trade(self.local.as_ref().unwrap(), band);
+                }
                 _ if d.history.active() => return,
                 Command::Hold => {
                     d.hold();

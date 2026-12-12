@@ -149,7 +149,8 @@ least one beat after its cue. Both fade to a stop when either track ends.
 | Enter | Start Smart or queue a Smart finish on loop return |
 | H | Hold the current low, mid and high balance while both records advance |
 | K / J | Finish by the next bar with Quick or start a longer Journey |
-| X | Toggle automatic tape echo for Smart and Journey |
+| D / F | Trade highs / mids between decks while playing |
+| X | Toggle automatic tape echo for trades, Smart and Journey |
 | L | Arm a two-bar mix loop, cancel while armed or release at the next wrap |
 | 1 | Throw the current audible beat into tape echo and a one-bar reply |
 | 5 | Scatter the beat into syncopated quarter-beat slices |
@@ -165,6 +166,25 @@ least one beat after its cue. Both fade to a stop when either track ends.
 | Q/W, E/R and U/I, O/P | Trim volume and low EQ on A and B |
 | ? | Show Playground help |
 | T | Fade out and return both decks to Grid Start in the ordinary mixer |
+
+#### Trade highs and mids
+
+Press **Space**, then **D** to bring B’s hats over A’s kick. Tap **F** on
+an offbeat and **F** again on the snare. Press **L** to loop the exchange
+and **Enter** to release into Smart at the wrap. Or skip the loop and
+press **Enter** when you want to finish.
+
+Each tap trades the lead of one band over 20 ms, even mid-ramp. The
+letters beside the bands show who leads. Bass and destination stay put.
+Use the arrows to fine-tune and **4** to queue the bass. During a finish,
+press **H** before trading. During Repeat, release the loop first.
+
+The player checks the next beat at each deck’s matched speed and volume.
+If the requested band is too quiet, the mix stays put. Check the trim or
+try again a beat later. These are frequency bands, not isolated instruments.
+The outgoing band briefly feeds tape echo, with less send for a dense
+reply. Rapid taps share one accent. **X** stops new sends and manual
+sampler gestures take priority.
 
 #### Stay in a blend
 

@@ -223,14 +223,7 @@ impl Dub {
 
     pub(super) fn echo_throw(&self) -> f32 {
         let Some(p) = self.plan else { return 0. };
-        if !self.auto_echo
-            || p.pace == Pace::Quick
-            || self.clearing
-            || self.pending
-            || self.launch.is_some()
-            || self.recall
-            || self.tick % 4 != 3
-        {
+        if !self.echo_available() || p.pace == Pace::Quick || self.tick % 4 != 3 {
             return 0.;
         }
         let beat = self.beat;
@@ -262,7 +255,7 @@ impl Dub {
         (bytes[4], bytes[5]) = self.history.feedback(self.frame, self.beat);
         bytes[6] = if !self.auto_echo {
             0
-        } else if self.throw_level > 0. {
+        } else if self.throw_level > 0. || self.trade_send.is_some() {
             2
         } else {
             1

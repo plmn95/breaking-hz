@@ -64,6 +64,20 @@ impl Profile {
         }
     }
 
+    // Average over a beat so a gap between hits isn't mistaken for silence.
+    pub fn band_rms(&self, frame: f64, beat: f64, band: usize) -> f32 {
+        if self.stride == 0 {
+            return 0.;
+        }
+        let start = frame as usize / self.stride;
+        let end = ((frame + beat) as usize / self.stride).min(self.energy.len() - 1);
+        if end <= start {
+            return 0.;
+        }
+        let power = self.energy[end][band + 1] - self.energy[start][band + 1];
+        (power / (2 * self.stride * (end - start)) as f64).sqrt() as f32
+    }
+
     pub fn band_changes(&self, frame: f64, beat: f64) -> [f32; 3] {
         let index = |offset: f64| ((frame + offset * beat) / self.stride as f64).round() as usize;
         if self.stride == 0 || frame < 4. * beat || index(8.) >= self.energy.len() {

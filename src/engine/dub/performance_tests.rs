@@ -283,6 +283,16 @@ fn outgoing_rest_uses_an_earlier_slice_or_returns_to_smooth() {
 const BAR: usize = 4 * BEAT;
 
 fn arrangement(incoming: usize, bars: usize, level: impl Fn(usize, usize) -> f32) -> Engine {
+    stereo_pair(incoming, bars, |i, b, n| {
+        level(i, b) * (0.047 * n as f32).sin()
+    })
+}
+
+fn stereo_pair(
+    incoming: usize,
+    bars: usize,
+    signal: impl Fn(usize, usize, usize) -> f32,
+) -> Engine {
     let mut e = Engine::local(Grid::new(8000));
     for (i, deck) in [Deck::A, Deck::B].into_iter().enumerate() {
         let beat = [BEAT, 4800][i];
@@ -290,7 +300,7 @@ fn arrangement(incoming: usize, bars: usize, level: impl Fn(usize, usize) -> f32
         let mut pcm = vec![[0.; 2]; anchor];
         for n in 0..bars * beat * 4 {
             let mut stereo = [0.; 2];
-            stereo[i] = level(usize::from(i == incoming), n / beat) * (0.047 * n as f32).sin();
+            stereo[i] = signal(usize::from(i == incoming), n / beat, n);
             pcm.push(stereo);
         }
         assert!(e.load(deck, &mut pcm));
@@ -740,4 +750,139 @@ fn kept_sampler_owns_the_send_through_the_bass_change() {
     for (i, (wet, dry)) in render(false).into_iter().zip(render(true)).enumerate() {
         assert_eq!(wet, dry, "frame {i}");
     }
+}
+
+#[test]
+fn trades_reverse_mid_ramp_without_moving_bass_destination_or_transport() {
+    for (band, key) in [(1, Command::TradeMids), (2, Command::TradeHighs)] {
+        for dest in 0..2 {
+            let omega = if band == 1 { 0.53 } else { 2.15 };
+            let mut e = stereo_pair(dest, 5, |_, _, n| 0.45 * (omega * n as f32).sin());
+            e.command(Command::AutoEcho);
+            let start = e.dub.as_ref().unwrap().frame;
+            let solo = (1 - dest) as f32;
+            e.command(key);
+            peak(&mut e, 40);
+            let partial = e.dub.as_ref().unwrap().blend.bands[band];
+            assert!((partial - solo).abs() < 0.2 && partial != solo);
+            e.command(key);
+            peak(&mut e, 1);
+            assert_eq!(e.dub.as_ref().unwrap().blend.bands[band], partial);
+            peak(&mut e, 160);
+            let target = [0.1, 0.9];
+            assert_eq!(e.dub.as_ref().unwrap().blend.bands[band], target[1 - dest]);
+            let power = |e: &mut Engine| {
+                let mut sum = 0.;
+                e.render_stereo(1000, |s| sum += s[dest].powi(2));
+                sum
+            };
+            let before = power(&mut e);
+            e.command(key);
+            peak(&mut e, 161);
+            let after = power(&mut e);
+            assert!(
+                after > 6. * before && before > 0.,
+                "band {band} deck {dest}: {before} -> {after}"
+            );
+            peak(&mut e, BAR);
+            let d = e.dub.as_ref().unwrap();
+            let mut expected = [solo; 3];
+            expected[band] = target[dest];
+            assert_eq!(d.blend.bands, expected);
+            assert!(d.blend.open && !d.blend.finish && d.plan.is_none());
+            assert_eq!(d.blend.target_b, dest == 1);
+            assert_eq!(d.frame, start + 2362 + BAR);
+            let pos = e.track_positions();
+            assert_eq!(pos[0].cursor, 500 + d.frame);
+            assert_eq!(pos[1].cursor, 637 + d.frame * 6 / 5);
+        }
+    }
+}
+
+#[test]
+fn trades_measure_the_next_matched_beat_and_obey_trims() {
+    let mut e = pair(|i, n, beat| {
+        if i == 0 || (n >= 6 * beat && n < 6 * beat + 300) {
+            0.4 * (n as f32 * 0.53).sin()
+        } else {
+            0.
+        }
+    });
+    peak(&mut e, 4 * BEAT);
+    e.command(Command::TradeMids);
+    assert!(!e.dub.as_ref().unwrap().blend.open);
+    peak(&mut e, BEAT + 200);
+    e.dub.as_mut().unwrap().trims[2] = 0;
+    e.command(Command::TradeHighs);
+    assert!(!e.dub.as_ref().unwrap().blend.open);
+    e.dub.as_mut().unwrap().trims[2] = 100;
+    e.command(Command::TradeHighs);
+    peak(&mut e, 161);
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands, [0., 0., 0.9]);
+}
+
+#[test]
+fn trade_tape_favors_space_and_yields_to_manual_replies() {
+    let tail = |dense: bool, bypass: bool, manual: bool| {
+        let mut e = pair(|i, n, beat| {
+            if n < beat / 4 || (i == 1 && dense && n < beat / 2) {
+                (n as f32 * 0.52).sin() * if i == 0 || dense { 0.4 } else { 0.06 }
+            } else {
+                0.
+            }
+        });
+        if bypass {
+            e.command(Command::AutoEcho);
+        }
+        if manual {
+            e.command(Command::Throw(Gesture::Scatter));
+        }
+        for _ in 0..31 {
+            e.command(Command::TradeMids);
+            peak(&mut e, 10);
+        }
+        if let Some(send) = &e.dub.as_ref().unwrap().trade_send {
+            assert_eq!(send.start, 0);
+        }
+        // Measure the main three-quarter-beat tape return after both dry hits.
+        peak(&mut e, 3 * BEAT / 4 - 310);
+        peak(&mut e, BEAT / 4)
+    };
+    let sparse = tail(false, false, false);
+    let dense = tail(true, false, false);
+    assert!(
+        sparse > dense * 2. && dense > 0.001,
+        "sparse {sparse} dense {dense}"
+    );
+    assert!(tail(false, true, false) < 0.0001);
+    assert!(tail(false, false, true) < 0.0001);
+}
+
+#[test]
+fn trade_loop_replays_the_exchange_and_releases_to_smart() {
+    let mut e = stereo_pair(1, 6, |_, _, n| 0.4 * (1.3 * n as f32).sin());
+    let mut live = Vec::new();
+    for command in [
+        Command::TradeHighs,
+        Command::TradeMids,
+        Command::TradeMids,
+        Command::LoopMix,
+    ] {
+        e.command(command);
+        e.render_stereo(2 * BEAT, |s| live.push(s));
+    }
+    assert!(e.dub.as_ref().unwrap().history.active());
+    e.command(Command::TradeMids);
+    e.command(Command::Transition(Pace::Smart));
+    let mut frame = 0;
+    e.render_stereo(2 * BAR, |s| {
+        if frame >= 64 {
+            assert_eq!(s, live[frame], "first difference at frame {frame}");
+        }
+        frame += 1;
+    });
+    let d = e.dub.as_ref().unwrap();
+    assert_eq!(d.frame, 2 * BAR);
+    assert!(d.plan.is_some_and(|p| p.pace == Pace::Smart));
+    assert_eq!(d.blend.bands, [0., 0.1, 0.9]);
 }

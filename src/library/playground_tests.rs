@@ -453,3 +453,32 @@ fn live_plans_loop_and_reset_at_minimum_size() {
     p.advance(4 * BEAT);
     assert!(p.render()[5].contains("Armed"));
 }
+
+#[test]
+fn compact_trade_keys_leads_and_refusals() {
+    let mut p = Pair::new();
+    p.tap(Char('d'));
+    assert!(p.render()[5].contains("D/F paused"));
+    p.tap(Char(' '));
+    p.tap(Char('D'));
+    p.advance(160);
+    let rows = p.render();
+    assert!(
+        rows[6].contains("F Mid A") && rows[6].contains("D High B"),
+        "{}",
+        rows[6]
+    );
+    assert!(rows[10].contains("Enter Finish") && rows[10].contains("L Loop"));
+    p.tap(Char('f'));
+    p.advance(160);
+    assert!(p.render()[6].contains("F Mid B"));
+    p.tap(KeyCode::Enter);
+    p.tap(Char('F'));
+    assert!(p.render()[5].contains("D/F locked"));
+    let mut p = Pair::with_b(0.);
+    p.tap(Char(' '));
+    p.tap(Char('d'));
+    assert!(p.render()[5].contains("B highs quiet"));
+    p.tap(Char('f'));
+    assert!(p.render()[5].contains("B mids quiet"));
+}
