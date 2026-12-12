@@ -1,0 +1,164 @@
+use super::*;
+
+// Index by live transport frame. During repeat the writer and all live
+// DSP state stay parked, so the ring itself is the playback buffer.
+pub(in crate::engine) struct History {
+    audio: Vec<Stereo>,
+    meters: Vec<(u64, [u8; 2])>,
+    valid_from: usize,
+    seam: Option<(usize, usize)>,
+    remaining: usize,
+    release: bool,
+    finish: bool,
+    bridge: Option<(Stereo, usize)>,
+    fade: usize,
+    last: Stereo,
+}
+impl History {
+    pub fn new(size: usize, rate: u32) -> Self {
+        Self {
+            audio: vec![[0.; 2]; size],
+            meters: vec![(0, [0; 2]); size.div_ceil(128)],
+            valid_from: 0,
+            seam: None,
+            remaining: 0,
+            release: false,
+            finish: false,
+            bridge: None,
+            last: [0.; 2],
+            fade: (rate as usize / 250).max(1),
+        }
+    }
+    // A Quick command may arrive just one sample before its deadline.
+    // Keep the landing sample-accurate and de-click the output at that edge.
+    pub(super) fn guard_short_fade(&mut self, frames: usize) {
+        if frames < self.fade {
+            self.bridge = Some((self.last, 0));
+        }
+    }
+    pub fn clear(&mut self, frame: usize) {
+        self.bridge = (self.active() && frame > 0).then_some((self.last, 0));
+        if frame == 0 {
+            self.last = [0.; 2];
+        }
+        self.valid_from = frame;
+        self.remaining = 0;
+        self.disarm();
+    }
+    pub fn disarm(&mut self) {
+        self.seam = None;
+        self.release = false;
+        self.finish = false;
+    }
+    pub fn active(&self) -> bool {
+        self.remaining > 0
+    }
+    pub fn behind(&self) -> usize {
+        self.remaining
+    }
+    pub fn release(&mut self, finish: bool) {
+        self.release = true;
+        self.finish |= finish;
+    }
+    pub fn feedback(&self, frame: usize, beat: f64) -> (u8, u8) {
+        let Some((at, _)) = self.seam else {
+            return (0, 0);
+        };
+        let (mode, left) = if !self.active() {
+            (1, at - frame)
+        } else {
+            (
+                if self.finish {
+                    4
+                } else if self.release {
+                    3
+                } else {
+                    2
+                },
+                self.remaining,
+            )
+        };
+        (mode, (left as f64 / beat).ceil() as u8)
+    }
+    fn smooth(&mut self, mut sample: Stereo) -> Stereo {
+        if let Some((from, n)) = self.bridge {
+            let t = ramp(0., self.fade as f64, n as f64);
+            for c in 0..2 {
+                sample[c] = from[c] * (1. - t) + sample[c] * t;
+            }
+            self.bridge = (n + 1 < self.fade).then_some((from, n + 1));
+        }
+        self.last = sample;
+        sample
+    }
+    pub(super) fn record(
+        &mut self,
+        frame: usize,
+        sample: Stereo,
+        master: &master::Master,
+        status: &[ChannelStatus; 2],
+    ) -> Stereo {
+        let sample = self.smooth(sample);
+        let i = frame % self.audio.len();
+        self.audio[i] = sample;
+        if i.is_multiple_of(128) {
+            self.meters[i / 128] = (master.snapshot(), status.map(|ch| ch.level));
+        }
+        if let Some((at, len)) = self.seam
+            && frame + 1 == at
+        {
+            self.remaining = len;
+        }
+        sample
+    }
+    pub fn meters(&self, frame: usize) -> (u64, [u8; 2]) {
+        self.meters[((frame - self.remaining) % self.audio.len()) / 128]
+    }
+}
+impl Dub {
+    pub fn loop_mix(&mut self) {
+        if self.history.active() {
+            self.history.release(false);
+            return;
+        }
+        if self.history.seam.is_some() {
+            self.history.disarm();
+            return;
+        }
+        let bar = self.tick / 4
+            + usize::from(self.frame >= self.boundary && (self.tick + 1).is_multiple_of(4));
+        for next in bar + 1..=bar + 3 {
+            if next < 2 {
+                continue;
+            }
+            let edge = |n: usize| (n as f64 * 4. * self.beat).round() as usize;
+            let (start, end) = (edge(next - 2), edge(next));
+            if start >= self.history.valid_from && end < self.end {
+                self.hold();
+                self.history.seam = Some((end, end - start));
+                break;
+            }
+        }
+    }
+    pub(super) fn replay(&mut self, tr: &Transport) -> Stereo {
+        let h = &mut self.history;
+        let (at, len) = h.seam.unwrap();
+        if h.remaining == len {
+            h.bridge = Some((h.audio[(at - 1) % h.audio.len()], 0));
+        }
+        let sample = h.smooth(h.audio[(at - h.remaining) % h.audio.len()]);
+        h.remaining -= 1;
+        if h.remaining == 0 {
+            if h.release {
+                let finish = h.finish;
+                h.disarm();
+                if finish {
+                    self.commit(tr, Pace::Smart);
+                }
+            } else {
+                h.remaining = len;
+            }
+        }
+        sample.map(|x| x * self.gate)
+    }
+}

@@ -146,6 +146,10 @@ least one beat after its cue. Both fade to a stop when either track ends.
 | Key | Playground action |
 | --- | --- |
 | Space | Run or pause both decks |
+| Enter | Commit to Smart, shorten a committed transition to Quick, or finish on loop return |
+| H | Hold the current low, mid and high balance while both records advance |
+| K / J | Request Quick / Journey directly |
+| L | Arm a two-bar mix loop, cancel while armed or release at the next wrap |
 | 1 | Throw the current audible beat into tape echo and a one-bar reply |
 | 5 | Scatter the beat into syncopated quarter-beat slices |
 | 6 | Bloom into a sustained, modulated reverb wash |
@@ -160,6 +164,47 @@ least one beat after its cue. Both fade to a stop when either track ends.
 | Q/W, E/R and U/I, O/P | Trim volume and low EQ on A and B |
 | ? | Show Playground help |
 | T | Fade out and return both decks to Grid Start in the ordinary mixer |
+
+#### Stay in a blend
+
+Press **Space**, then **Enter**. Smart heads for the other deck and
+finishes within eight bars. Listen as the incoming rhythm joins the mix.
+Press **H** when you want to stay there. Both records keep moving in time.
+Use **←** or **→** to choose A or B and adjust mids, **↑** or **↓** to
+adjust highs and **4** to trade bass. Press **Enter** to plan again from
+the current sound and positions, even to return to the original deck.
+
+While live, the suggestion updates each bar. The loader measures bass,
+mid and treble energy on the selected WAV timeline, including drift
+correction. The player compares half-bar windows for up to two bars
+before and two bars after candidate downbeats on both matched records.
+Watch for incoming bass, fading outgoing bass, midrange space or a rhythm
+change. The countdown shows beats to the bass handoff, then beats to exit.
+Once committed, the timing stays fixed until you intervene. The player
+moves the bands without seeking, adding repeats or triggering effects.
+
+Use **K** or press **Enter** again for Quick by the next bar. **J** looks
+for a longer journey of 16–32 bars. Weak evidence or a nearby track end
+favors an earlier Smooth finish. These estimates depend on aligned grids.
+They can miss gradual or syncopated changes and cannot judge key or phrasing.
+
+#### Repeat what you heard
+
+Press **L** to hold the blend and arm a loop through the end of the
+current bar. A tap exactly on a bar line includes the new bar. The player
+waits for two complete live bars after entry or Clear. It needs room to
+resume before either record ends. Press **L** again while armed to cancel.
+
+During Repeat, the waveforms and meters follow the captured stereo mix,
+including trims, effects and mastering. A short ramp smooths each wrap.
+Both live sources and the sampler wait at the seam. Steering, trims,
+master changes and sampler commands are locked. **Space** pauses replay.
+Press **L** to release at the next wrap or **Enter** to release and start
+a new Smart finish there. **Esc** returns immediately, clears captures
+and fades effects. Leaving Playground discards the loop. **2** still
+controls a single sampler reply during live playback.
+
+#### Blend manually
 
 Try **Space**, then **3**. The first bar of the blend brings in highs
 and some mids, then holds until you steer or finish. The cyan and pink bars show each deck’s share of the lows, mids and highs.
@@ -377,6 +422,9 @@ muted-deck isolation, late Keep, both handoff directions, dry output after
 Clear, cue alignment, track end and the 36 × 12 scene. Generated signals
 also check off-bar wraps, Smooth and Drop timing, manual overrides,
 Smart Master bypass, band meters and resizing through 72 × 24.
+Unequal-tempo stereo tests check Smart in both directions, Hold and
+replanning, Quick and Journey deadlines, loop seams, return positions,
+pause, Clear and reentry.
 The Linux and macOS pull-request jobs build the app and run the suite without
 an audio device.
 

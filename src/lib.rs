@@ -35,6 +35,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 const COMMAND_CAPACITY: usize = 32;
 
 struct Panel {
+    timeline: AtomicU64,
     meters: AtomicU64,
     data: AtomicU64,
     revision: std::sync::atomic::AtomicU32,
@@ -43,6 +44,7 @@ struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            timeline: Default::default(),
             meters: AtomicU64::default(),
             data: AtomicU64::new(1 << 26),
             revision: Default::default(),

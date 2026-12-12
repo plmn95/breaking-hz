@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::{Gesture, dub::slice};
+use crate::engine::{Gesture, Pace, dub::slice};
 use Color::Rgb;
 
 const AMBER: Color = Rgb(255, 179, 65);
@@ -7,6 +7,19 @@ const DECK: [Color; 2] = [Rgb(39, 233, 255), Rgb(255, 91, 181)];
 pub(super) const HELP: &[&str] = &[
     "Playground   T returns to mixer",
     "Space starts or pauses both.",
+    "Enter Smart finish within 8 bars.",
+    "Enter again or K Quick next bar.",
+    "J Journey looks 16–32 bars ahead.",
+    "Weak evidence favors early Smooth.",
+    "Beats count to bass then exit.",
+    "H holds live bands. Steer then",
+    "Enter to finish from here.",
+    "L loops two bars through this bar.",
+    "Wait for two full bars after Esc.",
+    "L again cancels or exits at wrap.",
+    "During repeat only Space, L, Esc,",
+    "Enter (finish on return), T and",
+    "help/quit work. Esc resumes live.",
     "1 Tape echoes this audible beat.",
     "5 Scatter chops it into quarters.",
     "6 Bloom sustains a reverb wash.",
@@ -33,6 +46,11 @@ pub(super) const HELP: &[&str] = &[
 pub(super) fn command(key: KeyCode) -> Option<Command> {
     use KeyCode::*;
     Some(match key {
+        Enter => Command::Transition(Pace::Smart),
+        Char('j' | 'J') => Command::Transition(Pace::Journey),
+        Char('k' | 'K') => Command::Transition(Pace::Quick),
+        Char('h' | 'H') => Command::Hold,
+        Char('l' | 'L') => Command::LoopMix,
         Char('m' | 'M') => Command::SmartMaster,
         Char(' ') => Command::DubToggle,
         Char('1') => Command::Throw(Gesture::Tape),
@@ -53,6 +71,7 @@ pub(super) struct Scene {
     pub state: u64,
     pub waiting: bool,
     data: u64,
+    timeline: [u8; 8],
     meters: [u8; 8],
     revision: u32,
     peaks: [u8; 512],
@@ -63,6 +82,7 @@ impl Default for Scene {
             state: 0,
             waiting: false,
             data: 0,
+            timeline: [0; 8],
             meters: [0; 8],
             revision: 0,
             peaks: [0; 512],
@@ -84,6 +104,7 @@ impl Scene {
         }
         let source = &audio.panel;
         self.data = source.data.load(Acquire);
+        self.timeline = source.timeline.load(Acquire).to_le_bytes();
         self.meters = source.meters.load(Acquire).to_le_bytes();
         let revision = source.revision.load(Acquire);
         if self.revision != revision {
@@ -247,10 +268,32 @@ impl Scene {
         } else {
             "4 Bass"
         };
-        lines.push(Line::styled(
-            format!("{action} → {}   {bass}", ["A", "B"][dest]),
-            Style::new().fg(DECK[dest]).bold(),
-        ));
+        let [pace, why, beats, exit, mode, left, ..] = self.timeline;
+        let target = ["A", "B"][dest];
+        let reason = ["Smooth", "Bass in", "Bass out", "Mid space", "Rhythm"][why as usize];
+        let message = if mode > 0 {
+            let state = ["", "Armed", "Repeat", "Release", "Release+Smart"][mode as usize];
+            format!("L {state} {left} beats → {target}")
+        } else if pace > 0 {
+            let name = ["", "Smart", "Quick", "Journey"][pace as usize];
+            let time = if beats > 0 {
+                format!("{beats} beats")
+            } else {
+                format!("out {exit}b")
+            };
+            format!("{name} → {target} {reason} {time}")
+        } else if data >> 25 & 1 != 0 || data >> 28 & 1 != 0 {
+            format!("{action} → {target}   {bass}")
+        } else {
+            format!("{action} → {target} · {reason} {beats}b")
+        };
+        let keys = match mode {
+            1 => "L Cancel  H Hold  Enter Finish",
+            2.. => "Locked · L Exit  Enter Finish  Esc",
+            _ if pace > 0 => "Enter Quick  H Hold  L Loop",
+            _ => "Enter Smart  H Hold  L Loop  4 Bass",
+        };
+        lines.push(Line::styled(message, Style::new().fg(DECK[dest]).bold()));
         if layout.is_some() {
             let n = usize::from((area.width - 32) / 3).min(30);
             let mut bars = vec![Span::styled(" A ", DECK[0])];
@@ -294,7 +337,9 @@ impl Scene {
         } else {
             "2 Keep"
         };
-        let label = if state >> 39 & 1 != 0 {
+        let label = if mode >= 2 {
+            "Mix, FX and trims locked".into()
+        } else if state >> 39 & 1 != 0 {
             "Track ended · T returns to mixer".into()
         } else if data >> 54 & 1 != 0 {
             "Ghost unavailable · finish blend".into()
@@ -302,12 +347,13 @@ impl Scene {
             format!("{gesture} {} · {status}  {hint}", 1 + (state >> 22 & 3))
         };
         lines.push(Line::styled(label, Style::new().fg(AMBER).bold()));
+        let gestures = if mode >= 2 {
+            "Space Pause   Esc Return now"
+        } else {
+            "1 Tape  5 Scatter  6 Bloom  7 Ghost"
+        };
         if let Some(l) = layout {
-            lines.push(Line::from(format!(
-                "1 Tape  5 Scatter  6 Bloom  7 Ghost{}  Esc Clear  ←→ Mids  ↑↓ Highs FX{:3}",
-                if data >> 55 & 1 != 0 { "✓" } else { "·" },
-                state >> 56
-            )));
+            lines.push(Line::from(format!("{keys}  {gestures}")));
             debug_assert_eq!(lines.len(), usize::from(l.tape_y()));
             frame.render_widget(
                 Paragraph::new(lines).style(Style::new().bg(BG).fg(Rgb(219, 232, 255))),
@@ -334,8 +380,8 @@ impl Scene {
             return;
         }
         lines.push(self.scope(area.width, kind));
-        lines.push(Line::from("1 Tape  5 Scatter  6 Bloom  7 Ghost"));
-        lines.push(Line::from("←→ Mids  ↑↓ Highs  Esc Clear  ^C"));
+        lines.push(Line::from(gestures));
+        lines.push(Line::from(keys));
         if area.height >= 17 {
             lines.push(Line::from(format!(
                 "{} BPM   Ghost {}",

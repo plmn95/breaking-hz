@@ -279,3 +279,169 @@ fn outgoing_rest_uses_an_earlier_slice_or_returns_to_smooth() {
         assert_eq!(e.dub.as_ref().unwrap().impact.is_some(), sounding);
     }
 }
+
+const BAR: usize = 4 * BEAT;
+
+fn arrangement(incoming: usize, bars: usize, level: impl Fn(usize, usize) -> f32) -> Engine {
+    let mut e = Engine::local(Grid::new(8000));
+    for (i, deck) in [Deck::A, Deck::B].into_iter().enumerate() {
+        let beat = [BEAT, 4800][i];
+        let anchor = 500 + i * 137;
+        let mut pcm = vec![[0.; 2]; anchor];
+        for n in 0..bars * beat * 4 {
+            let mut stereo = [0.; 2];
+            stereo[i] = level(usize::from(i == incoming), n / beat) * (0.047 * n as f32).sin();
+            pcm.push(stereo);
+        }
+        assert!(e.load(deck, &mut pcm));
+        e.command(Command::SetGrid(deck, [120000, 100000][i], anchor));
+    }
+    e.command(Command::Playground);
+    e.command(Command::DubToggle);
+    if incoming == 0 {
+        e.command(Command::Transition(Pace::Quick));
+        peak(&mut e, BAR + 1);
+    }
+    e
+}
+
+#[test]
+fn hold_and_replan_from_matched_positions() {
+    for dest in 0..2 {
+        let mut e = arrangement(dest, 14, |i, b| match i {
+            1 if b >= 12 => 0.55,
+            1 => 0.05,
+            _ if b >= 32 => 0.11,
+            _ => 0.4,
+        });
+        e.command(Command::Transition(Pace::Smart));
+        let d = e.dub.as_ref().unwrap();
+        let p = d.plan.unwrap();
+        assert_eq!((p.reason, p.landing, p.exit), (1, 3 * BAR, 4 * BAR));
+        assert_eq!(d.blend.target_b, dest == 1);
+        assert!(d.impact.is_none());
+        peak(&mut e, BAR);
+        let d = e.dub.as_ref().unwrap();
+        assert_eq!(d.plan.unwrap().landing, 3 * BAR);
+        let balance = d.blend.bands;
+        assert!((0.01..0.99).contains(&balance[2]));
+        e.command(Command::Hold);
+        let before = e.track_positions();
+        peak(&mut e, 3 * BAR);
+        assert_eq!(e.dub.as_ref().unwrap().blend.bands, balance);
+        for (start, end) in before.iter().zip(e.track_positions()) {
+            assert!(start.cursor < end.cursor);
+        }
+        e.command(Command::Transition(Pace::Smart));
+        let p = e.dub.as_ref().unwrap().plan.unwrap();
+        assert_eq!((p.reason, p.landing), (2, 8 * BAR));
+        peak(&mut e, 5 * BAR + 1);
+        let d = e.dub.as_ref().unwrap();
+        assert_eq!(d.blend.bands, [dest as f32; 3]);
+        assert!(d.plan.is_none() && d.ghost.len > 0);
+    }
+}
+
+#[test]
+fn deadlines_and_weak_evidence() {
+    let mut e = arrangement(1, 35, |i, b| if i == 1 && b >= 80 { 0.6 } else { 0.1 });
+    e.command(Command::Transition(Pace::Journey));
+    let p = e.dub.as_ref().unwrap().plan.unwrap();
+    assert_eq!((p.landing, p.exit), (20 * BAR, 21 * BAR));
+    peak(&mut e, BAR + 300);
+    e.command(Command::Transition(Pace::Smart));
+    peak(&mut e, 100);
+    e.command(Command::Transition(Pace::Quick));
+    assert_eq!(e.dub.as_ref().unwrap().plan.unwrap().exit, 2 * BAR);
+    peak(&mut e, BAR - 399);
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands, [1.; 3]);
+    let mut e = arrangement(1, 10, |i, b| {
+        if i == 1 && (b == 12 || b % 8 == 4) {
+            0.7
+        } else {
+            0.15
+        }
+    });
+    e.command(Command::Transition(Pace::Smart));
+    let p = e.dub.as_ref().unwrap().plan.unwrap();
+    assert_eq!((p.reason, p.exit), (0, 2 * BAR));
+    peak(&mut e, 9 * BAR + 1000);
+    e.command(Command::Transition(Pace::Journey));
+    let p = e.dub.as_ref().unwrap().plan.unwrap();
+    assert_eq!((p.reason, p.exit), (0, 10 * BAR - 1));
+}
+
+#[test]
+fn loop_repeats_stereo_output_and_returns_without_skipping() {
+    for tap in [1, 2 * BAR - 1, 2 * BAR, 2 * BAR + 1] {
+        let seam = if tap < 2 * BAR { 2 * BAR } else { 3 * BAR };
+        let mut e = arrangement(1, 8, |i, b| if i == 1 && b >= 12 { 0.6 } else { 0.2 });
+        e.command(Command::Transition(Pace::Smart));
+        e.command(Command::Throw(Gesture::Scatter));
+        e.command(Command::Keep);
+        let mut live = Vec::new();
+        e.render_stereo(tap, |s| live.push(s));
+        e.command(Command::LoopMix);
+        e.render_stereo(seam - tap, |s| live.push(s));
+        let parked = e.local.as_ref().unwrap().positions();
+        assert_eq!(e.dub.as_ref().unwrap().history.behind(), 2 * BAR);
+        assert_eq!(e.track_positions()[0].cursor, 500 + seam - 2 * BAR);
+        let mut replay = Vec::new();
+        e.render_stereo(2 * BAR, |s| replay.push(s));
+        assert_eq!(replay[0], live[seam - 1]);
+        assert!(replay[64..] == live[seam - 2 * BAR + 64..], "mix at {tap}");
+        assert!(
+            replay
+                .iter()
+                .any(|s| s[0].abs() > 0.001 && s[1].abs() > 0.001)
+        );
+        e.command(Command::LoopMix);
+        e.command(Command::LoopMix);
+        e.command(Command::Keep);
+        e.command(Command::Steer(false));
+        e.render_stereo(2 * BAR, |_| {});
+        assert_eq!(
+            e.track_positions().map(|p| p.cursor),
+            parked.map(|p| p.cursor)
+        );
+        let d = e.dub.as_ref().unwrap();
+        assert!(d.held && d.blend.target_b && !d.history.active());
+        peak(&mut e, 1);
+        assert_eq!(e.track_positions()[0].cursor, 500 + seam + 1);
+    }
+}
+
+#[test]
+fn isolated_hit_and_recurring_rests_leave_smooth_suggestion() {
+    for isolated in [false, true] {
+        let mut e = arrangement(1, 12, |i, b| {
+            if isolated && i == 1 && b == 12 {
+                0.8
+            } else if !isolated && (b + i) % 4 == 0 {
+                0.
+            } else {
+                0.12
+            }
+        });
+        peak(&mut e, BAR + 100);
+        let d = e.dub.as_ref().unwrap();
+        assert_eq!(d.suggestion.unwrap().reason, 0);
+        e.command(Command::Transition(Pace::Smart));
+        assert_eq!(e.dub.as_ref().unwrap().plan.unwrap().reason, 0);
+    }
+}
+
+#[test]
+fn quick_at_last_sample_preserves_seam() {
+    let mut e = pair(|i, _, _| if i == 0 { 0.6 } else { -0.6 });
+    let mut previous = 0.;
+    e.render_stereo(BAR - 1, |s| previous = s[0]);
+    e.command(Command::Transition(Pace::Quick));
+    e.render_stereo(2, |s| {
+        assert!((s[0] - previous).abs() < 0.01);
+        previous = s[0];
+    });
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands, [1.; 3]);
+    e.render_stereo(100, |s| previous = s[0]);
+    assert!(previous < -0.2);
+}

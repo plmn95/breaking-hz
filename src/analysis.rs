@@ -17,23 +17,28 @@ impl Analyzed {
 pub(crate) struct Profile {
     pub level: f32,
     stride: usize,
-    energy: Vec<[f64; 2]>,
+    energy: Vec<[f64; 4]>,
 }
 
 impl Profile {
     fn new(samples: &[Stereo], rate: u32) -> Self {
         let stride = (rate as usize / 200).max(1);
         let mut energy = Vec::with_capacity(samples.len() / stride + 1);
-        let mut sum = [0.; 2];
+        let mut sum = [0.; 4];
+        let mut body = [0.; 2];
+        let upper = 1. - (-std::f32::consts::TAU * 3000. / rate as f32).exp();
         energy.push(sum);
         let mut low = [0.; 2];
         let alpha = 1. - (-std::f32::consts::TAU * 150. / rate as f32).exp();
         for block in samples.chunks_exact(stride) {
             for frame in block {
-                for (y, &x) in low.iter_mut().zip(frame) {
+                for ((y, z), &x) in low.iter_mut().zip(&mut body).zip(frame) {
+                    *z += upper * (x - *z);
                     *y += alpha * (x - *y);
                     sum[0] += f64::from(x * x);
                     sum[1] += f64::from(*y * *y);
+                    sum[2] += f64::from((*z - *y).powi(2));
+                    sum[3] += f64::from((x - *z).powi(2));
                 }
             }
             energy.push(sum);
@@ -57,6 +62,38 @@ impl Profile {
             stride,
             energy,
         }
+    }
+
+    // Signed change in bass, body and treble. Require separation even
+    // between the quietest loud half-bar and the loudest quiet one.
+    pub fn change(&self, frame: f64, beat: f64) -> [f32; 3] {
+        if self.stride == 0 || frame < 4. * beat {
+            return [0.; 3];
+        }
+        let index = |half: i32| {
+            ((frame + f64::from(half) * 2. * beat) / self.stride as f64).round() as usize
+        };
+        if index(4) >= self.energy.len() {
+            return [0.; 3];
+        }
+        let range = |start, end| {
+            let mut min = [f64::MAX; 3];
+            let mut max = [0f64; 3];
+            for h in start..end {
+                let (a, b) = (index(h), index(h + 1));
+                for k in 0..3 {
+                    let p = (self.energy[b][k + 1] - self.energy[a][k + 1])
+                        / (2 * self.stride * (b - a).max(1)) as f64;
+                    min[k] = min[k].min(p);
+                    max[k] = max[k].max(p);
+                }
+            }
+            (min, max)
+        };
+        let (before, old_peak) = range(if frame >= 8. * beat { -4 } else { -2 }, 0);
+        let (after, new_peak) = range(0, 4);
+        let lift = |a: f64, b: f64| ((a - 1.5 * b).max(0.) / (a + b + 0.0004)) as f32;
+        std::array::from_fn(|i| lift(after[i], old_peak[i]) - lift(before[i], new_peak[i]))
     }
 
     pub fn drop_at(&self, frame: f64, beat: f64) -> bool {
