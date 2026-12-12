@@ -124,6 +124,8 @@ pub(super) struct Dub {
     master: master::Master,
     impact: Option<usize>,
     repeat: Vec<Stereo>,
+    repeat_power: [f32; 4],
+    repeat_start: usize,
     repeat_gain: f32,
     cancel_repeat: bool,
     kind: Gesture,
@@ -169,7 +171,7 @@ pub(super) struct Dub {
     pulse: f32,
     fade: f32,
     clearing: bool,
-    after_clear: Option<Gesture>,
+    after_clear: Option<(Gesture, bool)>,
     capture_tick: usize,
     fx: f32,
     blend: Blend,
@@ -189,7 +191,9 @@ impl Dub {
             exiting: false,
             master: master::Master::new(rate as f32, [0.; 2]),
             impact: None,
-            repeat: vec![[0.; 2]; n.div_ceil(4)],
+            repeat: vec![[0.; 2]; 4 * n.div_ceil(4)],
+            repeat_power: [0.; 4],
+            repeat_start: 0,
             repeat_gain: 0.,
             cancel_repeat: false,
             kind: Gesture::Tape,
@@ -349,7 +353,7 @@ impl Dub {
             return;
         }
         if self.clearing {
-            self.after_clear = Some(kind);
+            self.after_clear = Some((kind, false));
             return;
         }
         self.manual_override();
@@ -383,6 +387,9 @@ impl Dub {
     pub fn keep(&mut self) {
         self.ghost_missing = false;
         if self.clearing {
+            if let Some((_, keep)) = &mut self.after_clear {
+                *keep = !*keep;
+            }
             return;
         }
         if self.held || self.recall {
@@ -428,6 +435,7 @@ impl Dub {
         self.impact = Some(impact);
         self.cancel_repeat = false;
         self.repeat_gain = 1.;
+        self.repeat_power.fill(0.);
         let fade = (self.beat * 0.08).round() as usize;
         self.blend
             .schedule(0, impact - fade, fade, f32::from(self.blend.target_b));
@@ -459,19 +467,35 @@ impl Dub {
                 return [0.; 2];
             }
         }
-        let n = (self.beat / 4.).round() as usize;
-        if self.frame >= impact || self.frame < impact - 3 * n {
+        // Save four sixteenths of the audible outgoing contribution. Choose
+        // once, before either repeat, so a rest cannot erase a usable slice.
+        let n = ((self.beat / 4.).round() as usize).max(1);
+        if self.frame >= impact || self.frame < impact - 6 * n {
             return [0.; 2];
         }
-        let offset = self.frame - (impact - 3 * n);
-        if offset < n {
-            self.repeat[offset] = outgoing;
-            return [0.; 2];
-        }
+        let offset = self.frame - (impact - 6 * n);
         let p = (offset % n) as f64 / n as f64;
-        let gain = if offset < 2 * n { 0.24 } else { 0.15 };
         let env = ramp(0., 0.04, p) * (1. - ramp(0.82, 1., p));
-        self.repeat[offset % n].map(|x| x * gain * env * self.repeat_gain)
+        if offset < 4 * n {
+            let slice = offset / n;
+            self.repeat[offset] = outgoing.map(|x| x * env);
+            self.repeat_power[slice] += self.repeat[offset].iter().map(|x| x * x).sum::<f32>();
+            if offset + 1 == 4 * n && !self.cancel_repeat {
+                let mut best = 0;
+                for i in 1..4 {
+                    if self.repeat_power[i] >= self.repeat_power[best] {
+                        best = i;
+                    }
+                }
+                if self.repeat_power[best] < n as f32 * 1e-6 {
+                    self.manual_override();
+                }
+                self.repeat_start = best * n;
+            }
+            return [0.; 2];
+        }
+        let gain = if offset < 5 * n { 0.24 } else { 0.15 };
+        self.repeat[self.repeat_start + offset % n].map(|x| x * gain * self.repeat_gain)
     }
     pub fn blend(&mut self) {
         let start = self.bar_ahead(1);
@@ -812,8 +836,11 @@ impl Dub {
             self.tape.reset();
             self.clearing = false;
             self.fx = 0.;
-            if let Some(kind) = self.after_clear.take() {
+            if let Some((kind, keep)) = self.after_clear.take() {
                 self.trigger(kind);
+                if keep {
+                    self.keep();
+                }
             }
         }
         let mut answer = self.answer();
@@ -1035,7 +1062,7 @@ fn retrigger_waits_for_fade_and_steering_respects_finish() {
     d.fade = 0.7;
     d.clear();
     d.trigger(Gesture::Scatter);
-    assert!(d.clearing && d.after_clear == Some(Gesture::Scatter));
+    assert!(d.clearing && d.after_clear == Some((Gesture::Scatter, false)));
     assert_eq!(d.fade, 0.7);
     d.blend();
     d.blend();

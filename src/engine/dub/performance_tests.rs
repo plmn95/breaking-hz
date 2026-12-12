@@ -244,3 +244,38 @@ fn paused_clear_forgets_pickup_before_resuming() {
     e.command(Command::DubToggle);
     assert!(peak(&mut e, 1200) < 0.0001);
 }
+
+#[test]
+fn keep_during_clear_latches_the_new_gesture() {
+    let mut e = pair(|_, n, _| 0.3 * (n as f32 * 0.4).sin());
+    peak(&mut e, BEAT / 2);
+    e.command(Command::Clear);
+    e.command(Command::Throw(Gesture::Scatter));
+    e.command(Command::Keep);
+    peak(&mut e, 6 * BEAT);
+    let d = e.dub.as_ref().unwrap();
+    assert!(d.held && d.launch.is_some());
+}
+
+#[test]
+fn outgoing_rest_uses_an_earlier_slice_or_returns_to_smooth() {
+    for sounding in [false, true] {
+        let mut e = pair(|i, n, beat| {
+            if (i == 1 && n >= 8 * beat)
+                || (sounding && i == 0 && (7 * beat..7 * beat + beat / 5).contains(&n))
+            {
+                0.4 * (n as f32 * 0.047).sin()
+            } else {
+                0.
+            }
+        });
+        e.command(Command::Blend);
+        e.command(Command::Blend);
+        assert!(e.dub.as_ref().unwrap().impact.is_some());
+        peak(&mut e, 7 * BEAT + BEAT / 2);
+        let first = peak(&mut e, BEAT / 4);
+        let second = peak(&mut e, BEAT / 4 - 200);
+        assert_eq!(first > 0.004 && second > 0.004, sounding);
+        assert_eq!(e.dub.as_ref().unwrap().impact.is_some(), sounding);
+    }
+}

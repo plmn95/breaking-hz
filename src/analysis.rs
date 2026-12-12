@@ -77,8 +77,26 @@ impl Profile {
         let onset = power(0., 0.125)[0];
         onset > (power(-0.25, 0.)[0] * 2.5).max(0.001)
             && onset > full * 2.
+            // A single long kick can spill across the seam. Require energy
+            // well inside beat two, beyond that initial tail.
+            && power(1.25, 2.)[0] > (full * 1.5).max(0.001)
             && [power(0., 1.), power(1., 2.)]
                 .iter()
                 .all(|&[p, l]| p > (full * 1.8).max(0.001) && l > (low * 2.).max(0.0004))
+    }
+}
+
+#[test]
+fn single_hit_spilling_into_second_beat_is_not_a_drop() {
+    let beat = 2400;
+    for length in [2560, 4800] {
+        let mut audio = vec![[0.; 2]; beat * 6];
+        for (i, s) in audio[beat * 2..][..length].iter_mut().enumerate() {
+            *s = [0.6 * (i as f32 * 0.047).sin(); 2];
+        }
+        assert_eq!(
+            Profile::new(&audio, 8000).drop_at(4800., 2400.),
+            length == 4800
+        );
     }
 }

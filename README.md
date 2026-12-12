@@ -172,7 +172,8 @@ Both finishes take two bars. The loader measures bass and full-band power
 in roughly 5 ms blocks. At Finish, the player checks the incoming record at
 the matched midpoint downbeat. A sharp onset followed by two stronger beats
 can trigger Drop. You’ll hear two short, tapered sixteenth-note repeats of
-the outgoing deck just before the bass lands. Weak evidence, an isolated
+the outgoing deck just before the bass lands. The loudest of four recent
+slices supplies both repeats. If all four are quiet, Finish switches to Smooth. Weak evidence, an isolated
 hit, insufficient audio or an active reply keeps the smooth bass crossfade.
 Manual gestures take priority. **Esc** cancels the finish. This depends on
 accurate grids and can miss gradual or offbeat drops.
