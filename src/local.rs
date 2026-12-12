@@ -550,6 +550,10 @@ pub enum TransportNotice {
     Resumed,
     Cancelled,
     NoBeat,
+    PairMissing,
+    PairBusy,
+    PairGrid,
+    PairShort,
 }
 
 impl TransportNotice {
@@ -578,6 +582,10 @@ impl TransportNotice {
             21 => "Playing",
             22 => "Launch cancelled",
             23 => "Reference ends before next beat",
+            24 => "Playground needs two loaded WAVs",
+            25 => "Stop both decks and cancel queues",
+            26 => "Set both grids in Prep (F and ;)",
+            27 => "Need one beat after both cues",
             _ => return None,
         })
     }
@@ -925,5 +933,52 @@ impl Transport {
             self.reference = None;
         }
         (audio, click)
+    }
+}
+
+impl Transport {
+    pub(crate) fn start_pair(&mut self, rate: u32) -> Result<(u32, usize), TransportNotice> {
+        use TransportNotice::*;
+        if self.tracks.iter().any(|t| t.samples.is_empty()) {
+            return Err(PairMissing);
+        }
+        if self.launch.is_some() || self.tracks.iter().any(|t| t.playing) {
+            return Err(PairBusy);
+        }
+        if self
+            .tracks
+            .iter()
+            .any(|t| !(20000..=400000).contains(&t.bpm_milli))
+        {
+            return Err(PairGrid);
+        }
+        let bpm = self.tracks[0].bpm_milli;
+        let mut remaining = u64::MAX;
+        let mut cues = [0; 2];
+        for (t, cue) in self.tracks.iter().zip(&mut cues) {
+            *cue = t.launch_position(rate).ok_or(BadLaunchCue)?;
+            remaining = remaining.min(t.end() - *cue);
+        }
+        if remaining < u64::from(rate) * 60000 {
+            return Err(PairShort);
+        }
+        for (i, (t, cue)) in self.tracks.iter_mut().zip(cues).enumerate() {
+            t.reset_rate();
+            t.prep_fade = PrepFade::default();
+            t.cursor = cue;
+            if i == 1 {
+                t.matched_bpm = Some(bpm);
+            }
+            t.update_filter();
+        }
+        self.metronome = None;
+        self.reference = Some(0);
+        Ok((bpm, remaining.div_ceil(u64::from(bpm)) as usize))
+    }
+    pub(crate) fn dub_play(&mut self, run: bool) {
+        for t in &mut self.tracks {
+            t.playing = run;
+        }
+        self.reference = Some(0);
     }
 }

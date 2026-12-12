@@ -1,4 +1,7 @@
 mod loading;
+#[cfg(test)]
+mod playground_tests;
+mod scene;
 use loading::{Choice, LoadEvent, Source};
 use std::error::Error;
 use std::path::PathBuf;
@@ -138,6 +141,7 @@ pub struct MixerChannels {
 }
 
 pub struct Library {
+    scene: scene::Scene,
     folder: Option<PathBuf>,
     folder_state: Option<PathBuf>,
     folder_notice: String,
@@ -210,6 +214,7 @@ impl Library {
             timing: LaunchTiming::Bar,
             launch_wait: 0,
             detail_page: true,
+            scene: Default::default(),
             detail_spectrum: true,
         }
     }
@@ -312,6 +317,7 @@ impl Library {
         let _restore_mouse = RestoreMouse;
         let mut pixels = PrepPixels::default();
         let mut live = LivePixels::new();
+        let mut tape = crate::live_pixels::Tape::default();
         let mut next_live = Instant::now();
         let mut history = VisualHistory::default();
         let mut next_pixels = Instant::now();
@@ -323,6 +329,7 @@ impl Library {
             if audio.failed.load(Relaxed) {
                 return Err("Audio output stopped. Check the default device and restart.".into());
             }
+            self.scene.update(audio);
             self.poll_folders();
             self.poll_load(rate, &mut loads, &mut results);
             let refused = audio.refused_cues.swap(0, Relaxed);
@@ -354,6 +361,7 @@ impl Library {
             let size = terminal.size()?;
             if previous_size.replace(size) != Some(size) {
                 live.clear()?;
+                tape.clear()?;
                 pixels.clear()?;
                 next_live = Instant::now();
                 next_pixels = next_live;
@@ -361,6 +369,7 @@ impl Library {
             let live_visible = self.show_live_pixels(size.width, size.height);
             if !live_visible {
                 live.clear()?;
+                tape.clear()?;
             }
             if !self.show_pixels(size.width, size.height) {
                 pixels.clear()?;
@@ -370,7 +379,12 @@ impl Library {
                 .draw(|frame| self.draw(frame, rate, positions, channels))?
                 .area;
             if self.show_live_pixels(area.width, area.height) && Instant::now() >= next_live {
-                let rows = Self::live_rows(area.height);
+                let layout = if self.scene.state != 0 {
+                    scene::stage(area.width, area.height)
+                } else {
+                    None
+                };
+                let rows = layout.map_or_else(|| Self::live_rows(area.height), |l| l.rows);
                 let grids: [Option<BeatGrid>; 2] = self.tracks.each_ref().map(|track| {
                     let prep = track.as_ref()?.prep?;
                     Some(BeatGrid::new(
@@ -386,15 +400,19 @@ impl Library {
                     let mut view =
                         self.mix_view(index, track, position, rate, grids[index].as_ref());
                     view.cursor = audible_cursors[index];
+                    if layout.is_some() {
+                        view.palette = [Palette::DeckA, Palette::DeckB][index];
+                    }
                     Some(LiveLane {
                         wave: track.spectrum.as_ref()?,
                         view,
                         track_revision: self.revisions[index],
                         advancing: position.playing,
-                        y: 4 + index as u16 * (3 + rows),
+                        y: layout.map_or(4 + index as u16 * (3 + rows), |l| l.deck_y(index as u16)),
                     })
                 });
                 live.show(lanes, area.width, rows)?;
+                self.scene.show_tape(&mut tape, layout)?;
                 next_live = advance_frame(next_live, Duration::from_nanos(16_666_667));
             }
             if self.show_pixels(size.width, size.height)
@@ -475,6 +493,13 @@ impl Library {
         width >= 36
             && height >= 18
             && self.graphics
+            && (!self.scene.active()
+                || (self.scene.state != 0
+                    && scene::stage(width, height).is_some()
+                    && self
+                        .tracks
+                        .iter()
+                        .all(|t| t.as_ref().is_some_and(|t| t.spectrum.is_some()))))
             && self.live_pixels
             && !self.choosing()
             && !self.detail_classic
@@ -658,6 +683,37 @@ impl Library {
                 _ => {}
             }
             return false;
+        }
+        if matches!(self.focus, Focus::Playback) {
+            if self.scene.waiting {
+                return false;
+            }
+            if matches!(key.code, KeyCode::Char('t' | 'T')) {
+                self.notice = if self.loading.is_some() {
+                    "Wait for loading to finish"
+                } else if commands.push(Command::Playground).is_err() {
+                    "Audio busy. Try T again."
+                } else {
+                    self.scene.waiting = true;
+                    ""
+                }
+                .into();
+                return false;
+            }
+            if self.scene.active() {
+                if key.code == KeyCode::Char('?') {
+                    self.help_scroll = Some(0);
+                } else if let Some(command) = scene::command(key.code) {
+                    if commands.push(command).is_err() {
+                        self.notice = "Tap dropped. Try again.".into();
+                    }
+                } else if let KeyCode::Char(c) = key.code
+                    && "QWERUIOP".contains(c.to_ascii_uppercase())
+                {
+                    self.mixer_key(c, commands);
+                }
+                return false;
+            }
         }
         if matches!(self.focus, Focus::Playback | Focus::Results) {
             match key.code {
@@ -1369,7 +1425,7 @@ impl Library {
             "Enter opens [DIR]. Backspace up.",
             "1 loads Deck A. 2 loads Deck B.",
             "/ searches. Enter shows matches.",
-            "",
+            "T Playground from stopped mixer",
             "Mixer keys        Deck A Deck B",
         ]
         .map(str::to_owned)
@@ -1436,6 +1492,9 @@ impl Library {
             "for the fade. D/L cancels a queue.".into(),
             "Retry from the same WAV result.".into(),
         ]);
+        if self.scene.active() {
+            lines = scene::HELP.iter().map(|s| s.to_string()).collect();
+        }
         if body.width < 36 {
             frame.render_widget(Paragraph::new("Resize for help. Esc Back"), body);
             return;
@@ -1478,6 +1537,10 @@ impl Library {
         }
         if let Focus::Prep(view) = &self.focus {
             self.draw_prep(frame, view, rate, positions[view.deck as usize]);
+            return;
+        }
+        if self.scene.state != 0 {
+            self.scene.draw(frame, rate, self, positions, channels);
             return;
         }
         let browse = matches!(self.focus, Focus::Results | Focus::Search);
@@ -1546,7 +1609,7 @@ impl Library {
             Focus::Playback => [
                 if area.width >= 69 {
                     format!(
-                        "Tab Tracks  / Find  Y Next {timing}  V {}  N {}  ? Help  ^C Quit",
+                        "T Playground  Tab Tracks / Find Y Next {timing} V {} N {} ? Help ^C",
                         if pixels {
                             "Cells"
                         } else if self.detail_classic && self.graphics {
@@ -1559,7 +1622,7 @@ impl Library {
                         self.palette_name()
                     )
                 } else {
-                    format!("Tab Tracks  Y Next {timing}  ? Help ^C")
+                    format!("T Playground Tab Y Next {timing} ? Help")
                 },
                 format!("A {} Z Sync G/H ±", transport_keys(0, positions[0])),
                 format!("B {} M Sync [/] ±", transport_keys(1, positions[1])),
@@ -1806,6 +1869,7 @@ mod tests {
             timing: LaunchTiming::Bar,
             launch_wait: 0,
             detail_page: true,
+            scene: Default::default(),
             detail_spectrum: true,
         };
         let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
@@ -2189,7 +2253,7 @@ mod tests {
         assert!(lib.tracks[0].is_some());
     }
 
-    fn wav_header(length: u32) -> Vec<u8> {
+    pub(super) fn wav_header(length: u32) -> Vec<u8> {
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + length).to_le_bytes());
         wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");

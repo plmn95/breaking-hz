@@ -119,6 +119,7 @@ Long tracks can take several seconds to load and must fit in memory.
 | A / J | Play or pause A / B at the current position |
 | S / K | Stop and return A / B to its cue |
 | D / L | Queue A / B against the playing deck, or press again to cancel |
+| T | In the mixer, enter Playground with two stopped, gridded WAVs |
 | Y | In the mixer, switch the next queue request between bar (default) and beat |
 | Z / M | Match A to B / B to A, snapping to the nearest beat if both play |
 | V / N | In the mixer, cycle waveform views / switch spectrum and deck colors |
@@ -133,6 +134,46 @@ Long tracks can take several seconds to load and must fit in memory.
 In help, use ↑ / ↓ to scroll and Esc or ? to return. Playback and armed
 launches continue while help is open. Esc returns from results to the mixer.
 Search accepts spaces, digits and punctuation, including ?.
+
+### Play a live blend
+
+Load two WAVs, check both grids in Prep and cancel any queued launch.
+With both decks stopped, close the browser and press **T**. Playground
+starts paused at each Launch Cue (or Grid Start). B runs at A’s tempo
+using Re-pitch. A is audible and B starts silent. Each deck needs at
+least one beat after its cue. Both fade to a stop when either track ends.
+
+| Key | Playground action |
+| --- | --- |
+| Space | Run or pause both decks |
+| 1 | Throw the current audible beat into tape echo and a one-bar reply |
+| 5 | Scatter the beat into syncopated quarter-beat slices |
+| 6 | Bloom into a sustained, modulated reverb wash |
+| 7 | Recall a Ghost of the outgoing deck from the last completed handoff |
+| 2 | Keep the sample and pattern on the next bar, or release into a tail |
+| Esc | Fade out effects, forget captures and hold the current band balance |
+| 3 | Start a blend next bar, then press again to finish over two bars |
+| ← / → | Move mids and choose A / B as the finish destination |
+| ↑ / ↓ | Move highs toward B / A independently |
+| 4 | Swap the bass on the next bar |
+| Q/W, E/R and U/I, O/P | Trim volume and low EQ on A and B |
+| ? | Show Playground help |
+| T | Fade out and return both decks to Grid Start in the ordinary mixer |
+
+Try **Space**, then **3**. The first bar of the blend brings in highs
+and some mids, then holds until you steer or finish. The cyan and pink bars show each deck’s share of the lows, mids and highs.
+Compact mode shows B’s percentages. Watch the named destination before pressing
+**3** again. Steering locks during the finish. After the handoff, **3** opens the return blend. Manual
+trims persist through handoffs. Leaving restores the mixer settings.
+
+Tap **1**, **5** or **6** during a blend to sample what you hear from
+both records. The reply starts on the next beat. Tap the same key again
+during a reply to vary it. The amber waveform shows the repeating slices.
+Press **2** during the reply or up to two bars afterward to keep that
+sample and rhythm through a handoff. **7** uses the outgoing deck’s
+audible contribution during the finish and supports the same variation,
+Keep and Clear controls. A muted outgoing deck leaves no Ghost.
+Captures stay in memory for this performance only.
 
 ### Prepare a track
 
@@ -307,6 +348,9 @@ phase against offbeat bass, automatic bar selection, drift correction,
 beat queues, pause, waveform markers, graphics cleanup and hangup detection.
 Grid choice tests cover both timelines, cancellation during playback,
 keyboard focus, cue retention and stale saves.
+Generated stereo WAVs exercise Playground key dispatch, distinct effects,
+muted-deck isolation, late Keep, both handoff directions, dry output after
+Clear, cue alignment, track end and the 36 × 12 scene.
 The Linux and macOS pull-request jobs build the app and run the suite without
 an audio device.
 

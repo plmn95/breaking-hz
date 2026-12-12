@@ -1,0 +1,924 @@
+//! Paired transport, three-band crossfade and a one-beat sampler.
+//! Buffers are reserved for the slowest legal tempo before starting the stream.
+mod space;
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    Tape,
+    Scatter,
+    Bloom,
+    Ghost,
+}
+
+struct Fragment {
+    audio: Vec<Stereo>,
+    peaks: [u8; 512],
+    len: usize,
+}
+impl Fragment {
+    fn new(n: usize) -> Self {
+        Self {
+            audio: vec![[0.; 2]; n],
+            peaks: [0; 512],
+            len: 0,
+        }
+    }
+}
+
+fn ramp(start: f64, end: f64, t: f64) -> f32 {
+    let x = ((t - start) / (end - start)).clamp(0., 1.) as f32;
+    x * x * (3. - 2. * x)
+}
+struct Delay {
+    buf: Vec<f32>,
+    n: usize,
+    filled: usize,
+}
+impl Delay {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0.; len],
+            n: 0,
+            filled: 0,
+        }
+    }
+    fn read(&self) -> f32 {
+        if self.filled < self.buf.len() {
+            0.
+        } else {
+            self.buf[self.n]
+        }
+    }
+    fn push(&mut self, v: f32) {
+        self.buf[self.n] = v;
+        self.n = (self.n + 1) % self.buf.len();
+        self.filled = (self.filled + 1).min(self.buf.len());
+    }
+}
+fn lp(y: &mut f32, x: f32, a: f32) -> f32 {
+    *y += a * (x - *y);
+    *y
+}
+fn slide(y: &mut f32, to: f32, step: f32) {
+    *y += (to - *y).clamp(-step, step);
+}
+#[derive(Clone, Copy)]
+struct Move {
+    start: usize,
+    duration: usize,
+    from: f32,
+    to: f32,
+}
+#[derive(Default)]
+struct Blend {
+    bands: [f32; 3],
+    moves: [Option<Move>; 3],
+    open: bool,
+    finish: bool,
+    target_b: bool,
+    bias: f32,
+    bass_b: bool,
+    high: f32,
+}
+impl Blend {
+    fn schedule(&mut self, band: usize, start: usize, duration: usize, to: f32) {
+        self.moves[band] = Some(Move {
+            start,
+            duration,
+            from: self.bands[band],
+            to,
+        });
+    }
+    fn advance(&mut self, frame: usize) {
+        for i in 0..3 {
+            if let Some(m) = self.moves[i]
+                && frame >= m.start
+            {
+                if frame - m.start >= m.duration {
+                    self.bands[i] = m.to;
+                    self.moves[i] = None;
+                } else {
+                    self.bands[i] = m.from
+                        + (m.to - m.from) * ramp(0., m.duration as f64, (frame - m.start) as f64);
+                }
+            }
+        }
+        if self.finish && self.moves.iter().all(Option::is_none) {
+            self.open = false;
+            self.finish = false;
+        }
+    }
+    fn stop(&mut self) {
+        self.moves = [None; 3];
+        self.finish = false;
+        self.open = self.bands != [0.; 3] && self.bands != [1.; 3];
+        self.bias = self.bands[1];
+        self.high = self.bands[2];
+        self.bass_b = self.bands[0] >= 0.5;
+    }
+}
+pub(super) struct Dub {
+    pub exiting: bool,
+    kind: Gesture,
+    bloom: space::Space,
+    bloom_active: bool,
+    ghost: Fragment,
+    candidate: Fragment,
+    frozen: bool,
+    candidate_audible: bool,
+    ghost_missing: bool,
+    ghost_in_saved: bool,
+    pub running: bool,
+    pub frame: usize,
+    pub end: usize,
+    pub trims: [u8; 4],
+    pub status: [ChannelStatus; 2],
+    smoothed: [f32; 4],
+    peak: Stereo,
+    gate: f32,
+    rate: f32,
+    beat: f64,
+    tick: usize,
+    boundary: usize,
+    tape: space::Space,
+    bass: [Stereo; 2],
+    reply: Stereo,
+    hp: Stereo,
+    color: Stereo,
+    alpha: [f32; 3],
+    record: Vec<Stereo>,
+    saved: Vec<Stereo>,
+    written: usize,
+    len: usize,
+    bins: [f32; 8],
+    trace: u16,
+    pending: bool,
+    change: bool,
+    shape: usize,
+    launch: Option<usize>,
+    held: bool,
+    recall: bool,
+    until: usize,
+    pulse: f32,
+    fade: f32,
+    clearing: bool,
+    after_clear: Option<Gesture>,
+    capture_tick: usize,
+    fx: f32,
+    blend: Blend,
+    upper: [Stereo; 2],
+    crossover: f32,
+    recording: [u8; 512],
+    captured: [u8; 512],
+    revision: u32,
+    empty: bool,
+}
+
+impl Dub {
+    pub fn new(rate: u32, tempo: u32) -> Self {
+        let beat = rate as f64 * 60000. / tempo as f64;
+        let n = beat.ceil() as usize + 2;
+        Self {
+            exiting: false,
+            kind: Gesture::Tape,
+            bloom: space::Space::new(2, rate as f32, (beat * 4.) as f32),
+            bloom_active: false,
+            ghost: Fragment::new(n),
+            candidate: Fragment::new(n),
+            frozen: false,
+            candidate_audible: false,
+            ghost_missing: false,
+            ghost_in_saved: false,
+            running: false,
+            frame: 0,
+            end: 0,
+            trims: [100; 4],
+            status: [
+                ChannelStatus {
+                    fader: 100,
+                    bass_eq: 100,
+                    fader_open: true,
+                    ..Default::default()
+                },
+                ChannelStatus {
+                    bass_eq: 0,
+                    ..Default::default()
+                },
+            ],
+            smoothed: [1.; 4],
+            peak: [0.; 2],
+            gate: 0.,
+            rate: rate as f32,
+            beat,
+            tick: 0,
+            boundary: beat.round() as usize,
+            tape: space::Space::new(0, rate as f32, (beat * 4.) as f32),
+            bass: [[0.; 2]; 2],
+            reply: [0.; 2],
+            hp: [0.; 2],
+            color: [0.; 2],
+            alpha: [165., 235., 5900.]
+                .map(|f| 1. - (-std::f32::consts::TAU * f / rate as f32).exp()),
+            record: vec![[0.; 2]; n],
+            saved: vec![[0.; 2]; n],
+            written: 0,
+            len: 0,
+            bins: [0.; 8],
+            trace: 0,
+            pending: false,
+            change: false,
+            shape: 0,
+            launch: None,
+            held: false,
+            recall: false,
+            until: 0,
+            pulse: 0.,
+            fade: 1.,
+            clearing: false,
+            after_clear: None,
+            capture_tick: 0,
+            fx: 0.,
+            blend: Blend::default(),
+            upper: [[0.; 2]; 2],
+            crossover: 1. - (-std::f32::consts::TAU * 3300. / rate as f32).exp(),
+            recording: [0; 512],
+            captured: [0; 512],
+            revision: 0,
+            empty: false,
+        }
+    }
+    pub fn finished_exit(&self) -> bool {
+        self.exiting && self.gate == 0.
+    }
+    pub fn begin(&mut self, tempo: u32, end: usize) {
+        self.beat = f64::from(self.rate) * 60000. / f64::from(tempo);
+        self.tape.set_beat(self.beat as f32);
+        self.bloom.set_beat(self.beat as f32);
+        self.end = end;
+        self.exiting = false;
+        self.running = false;
+        self.trims = [100; 4];
+        self.smoothed = [1.; 4];
+        self.status = [
+            ChannelStatus {
+                fader: 100,
+                bass_eq: 100,
+                fader_open: true,
+                level: 0,
+            },
+            ChannelStatus::default(),
+        ];
+        self.kind = Gesture::Tape;
+        self.shape = 0;
+        self.reset();
+    }
+    fn wipe(&mut self) {
+        self.ghost.len = 0;
+        self.ghost_in_saved = false;
+        self.ghost_missing = false;
+        self.candidate.len = 0;
+        self.bloom.reset();
+        self.bloom_active = false;
+        self.reply = [0.; 2];
+        self.pending = false;
+        self.change = false;
+        self.launch = None;
+        self.held = false;
+        self.recall = false;
+        self.len = 0;
+        self.trace = 0;
+        self.pulse = 0.;
+        self.empty = false;
+        self.until = 0;
+    }
+    fn reset(&mut self) {
+        self.after_clear = None;
+        self.wipe();
+        self.tape.reset();
+        self.frame = 0;
+        self.tick = 0;
+        self.boundary = self.beat.round() as usize;
+        self.written = 0;
+        self.bins = [0.; 8];
+        self.bass = [[0.; 2]; 2];
+        self.reply = [0.; 2];
+        self.hp = [0.; 2];
+        self.color = [0.; 2];
+        self.fx = 0.;
+        self.fade = 1.;
+        self.clearing = false;
+        self.blend = Blend::default();
+        self.upper = [[0.; 2]; 2];
+        self.recording.fill(0);
+        self.peak = [0.; 2];
+        self.gate = 0.;
+    }
+    pub fn clear(&mut self) {
+        self.after_clear = None;
+        self.cancel_blend();
+        if self.running && self.gate > 0. {
+            self.clearing = true;
+        } else {
+            self.wipe();
+            self.tape.reset();
+            self.fx = 0.;
+            self.clearing = false;
+            self.fade = 0.;
+        }
+    }
+    pub fn trigger(&mut self, kind: Gesture) {
+        self.ghost_missing = false;
+        if kind == Gesture::Ghost && (self.ghost.len == 0 || self.clearing) {
+            self.ghost_missing = true;
+            return;
+        }
+        if self.clearing {
+            self.after_clear = Some(kind);
+            return;
+        }
+        if self.kind != kind {
+            self.pending = false;
+            self.recall = false;
+            self.launch = None;
+            self.held = false;
+            self.change = false;
+            self.pulse = 0.;
+            self.kind = kind;
+        }
+        self.throw();
+    }
+    fn throw(&mut self) {
+        self.empty = false;
+        if self.launch.is_some() || self.pending || self.recall {
+            self.change = true;
+        } else {
+            self.pending = true;
+            // A command can arrive before on_beat processes the first frame of a new beat.
+            self.capture_tick = self.tick + 1 + usize::from(self.frame >= self.boundary);
+            self.len = 0;
+            self.trace = 0;
+            self.held = false;
+        }
+        if self.kind == Gesture::Tape {
+            self.pulse = 1.;
+        }
+    }
+    pub fn keep(&mut self) {
+        self.ghost_missing = false;
+        if self.clearing {
+            return;
+        }
+        if self.held || self.recall {
+            self.held = false;
+            self.recall = false;
+            self.change = false;
+            self.launch = None;
+            self.pending = false;
+            self.until = self.tick + 8;
+        } else if self.len > 0 || self.pending {
+            self.recall = true;
+            self.empty = false;
+        } else {
+            self.empty = true;
+        }
+    }
+    fn next_bar(&self) -> usize {
+        // Commands arrive before processing the frame at a beat boundary.
+        let beat = self.tick + usize::from(self.frame >= self.boundary);
+        (((beat / 4 + 1) * 4) as f64 * self.beat).round() as usize
+    }
+    pub fn blend(&mut self) {
+        let start = self.next_bar();
+        let bar = (4. * self.beat).round() as usize;
+        let b = &mut self.blend;
+        if b.finish {
+            b.stop();
+            return;
+        }
+        if !b.open {
+            b.open = true;
+            let entered_b = b.bands[1] > 0.5;
+            b.target_b = !entered_b;
+            b.bass_b = entered_b;
+            b.bias = if b.target_b { 0.35 } else { 0.65 };
+            b.schedule(1, start, bar, b.bias);
+            b.high = if b.target_b { 0.85 } else { 0.15 };
+            b.schedule(2, start, bar, b.high);
+        } else {
+            b.finish = true;
+            self.frozen = false;
+            self.candidate_audible = false;
+            self.candidate.len = 0;
+            self.candidate.peaks.fill(0);
+            let to = if b.target_b { 1. } else { 0. };
+            for i in 0..3 {
+                b.schedule(i, start, bar * 2, to);
+            }
+            b.schedule(0, start + bar * 3 / 4, bar / 2, to);
+        }
+    }
+    pub fn steer(&mut self, right: bool) {
+        if !self.blend.open || self.blend.finish {
+            return;
+        }
+        let b = &mut self.blend;
+        b.open = true;
+        b.target_b = right;
+        b.bias = (b.bias + if right { 0.10 } else { -0.10 }).clamp(0.05, 0.95);
+        let start = b.moves[1].map_or(self.frame, |m| m.start.max(self.frame));
+        b.schedule(1, start, (self.beat * 0.5) as usize, b.bias);
+    }
+    pub fn highs(&mut self, to_b: bool) {
+        let b = &mut self.blend;
+        if !b.open || b.finish {
+            return;
+        }
+        b.high = (b.high + if to_b { 0.1 } else { -0.1 }).clamp(0., 1.);
+        let start = b.moves[2].map_or(self.frame, |m| m.start.max(self.frame));
+        b.schedule(2, start, (self.beat * 0.5) as usize, b.high);
+    }
+    pub fn swap(&mut self) {
+        let start = self.next_bar();
+        let b = &mut self.blend;
+        if !b.open || b.finish {
+            return;
+        }
+
+        b.bass_b = !b.bass_b;
+        b.schedule(
+            0,
+            start,
+            (self.beat * 0.5) as usize,
+            if b.bass_b { 1. } else { 0. },
+        );
+    }
+    pub fn cancel_blend(&mut self) {
+        self.blend.stop();
+    }
+    // Panel word: three band percentages, blend flags, 16-bit phase
+    // (65535 = parked), one-based pattern, gesture and Ghost availability.
+    pub fn publish(&self, out: &crate::Panel) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let b = &self.blend;
+        let bands = b.bands.map(|v| (100. * v).round() as u64);
+        let phase = self.launch.map_or(65535, |start| {
+            ((self.phase(start) / 4.).min(1.) * 65534.) as u64
+        });
+        let shape = if self.len > 0 {
+            self.shape as u64 + 1
+        } else {
+            0
+        };
+        let data = bands[0]
+            | bands[1] << 8
+            | bands[2] << 16
+            | (b.open as u64) << 24
+            | (b.finish as u64) << 25
+            | ((if b.open { b.target_b } else { b.bands[1] < 0.5 }) as u64) << 26
+            | (b.moves[0].is_some() as u64) << 28
+            | phase << 32
+            | shape << 48
+            | (self.kind as u64) << 52
+            | (self.ghost_missing as u64) << 54
+            | ((self.ghost.len > 0) as u64) << 55;
+        if self.revision != out.revision.load(Relaxed) {
+            for (chunk, word) in self.captured.as_chunks::<8>().0.iter().zip(&out.wave) {
+                word.store(u64::from_le_bytes(*chunk), Relaxed);
+            }
+            out.revision.store(self.revision, Release);
+        }
+        out.data.store(data, Release);
+    }
+    fn on_beat(&mut self) {
+        self.tick += 1;
+        self.boundary = ((self.tick + 1) as f64 * self.beat).round() as usize;
+        if self.pending && self.tick >= self.capture_tick {
+            self.pending = false;
+            if self.kind == Gesture::Ghost && self.ghost.len > 0 {
+                self.ghost_in_saved = false;
+                self.len = self.ghost.len;
+                self.captured = self.ghost.peaks;
+                self.revision = self.revision.wrapping_add(1);
+                self.shape = (self.shape + 1) % 4;
+                self.launch = Some(self.tick);
+            } else if self.kind != Gesture::Ghost
+                && self.bins.iter().copied().fold(0., f32::max) > 0.001
+            {
+                std::mem::swap(&mut self.record, &mut self.saved);
+                self.len = self.written;
+                self.captured = self.recording;
+                self.revision = self.revision.wrapping_add(1);
+                self.trace = self.bins.iter().enumerate().fold(0, |mask, (i, x)| {
+                    mask | (((x * 10.).ceil().min(3.) as u16) << (i * 2))
+                });
+                self.shape = (self.frame ^ (self.trace as usize >> 4) ^ self.tick) % 4;
+                self.launch = Some(self.tick);
+            } else {
+                self.recall = false;
+                self.change = false;
+                self.empty = true;
+            }
+        }
+        if self.candidate.len > 0 && self.blend.finish && !self.frozen {
+            // Mark this complete beat as frozen until the handoff resolves.
+            self.frozen = self.candidate_audible;
+            if !self.frozen {
+                self.candidate.len = 0;
+            }
+        }
+        self.bins = [0.; 8];
+        self.recording.fill(0);
+        self.written = 0;
+        if self.change && self.len > 0 {
+            self.shape = (self.shape + 1 + self.tick % 3) % 4;
+            self.launch = Some(self.tick);
+            self.change = false;
+        }
+        if self.recall && self.tick.is_multiple_of(4) && self.len > 0 {
+            self.held = true;
+            self.recall = false;
+            self.launch = Some(self.tick);
+        }
+        if let Some(at) = self.launch
+            && self.tick >= at + 4
+        {
+            if self.held {
+                self.launch = Some(self.tick);
+            } else {
+                self.launch = None;
+                self.until = self.tick + 8;
+            }
+        }
+        if self.launch.is_none() && !self.recall && self.tick >= self.until {
+            self.len = 0;
+            self.trace = 0;
+        }
+    }
+    // Count from the actual launch sample so each kept bar starts at phase zero.
+    fn phase(&self, start: usize) -> f64 {
+        let first = (start as f64 * self.beat).round() as usize;
+        self.frame.saturating_sub(first) as f64 / self.beat
+    }
+    fn answer(&self) -> Stereo {
+        let Some(start) = self.launch else {
+            return [0.; 2];
+        };
+        let phase = self.phase(start);
+        let (position, gain) = slice(self.kind, self.shape, phase);
+        let source = if self.kind == Gesture::Ghost && !self.ghost_in_saved {
+            &self.ghost.audio
+        } else {
+            &self.saved
+        };
+        source[((position * self.len as f64).round() as usize).min(self.len - 1)].map(|x| x * gain)
+    }
+    pub fn snapshot(&self) -> u64 {
+        let stage = if self.clearing {
+            7
+        } else if self.empty {
+            6
+        } else if self.recall {
+            4
+        } else if self.held {
+            5
+        } else if self.pending {
+            1
+        } else if self.launch.is_some() {
+            2
+        } else if self.len > 0 {
+            3
+        } else {
+            0
+        };
+        // Trim values use seven bits. Spare high bits carry mode and transport.
+        1 << 47
+            | stage << 16
+            | (self.shape as u64) << 22
+            | self
+                .trims
+                .iter()
+                .enumerate()
+                .fold(0, |m, (i, v)| m | (*v as u64) << (24 + i * 8))
+            | (self.running as u64) << 31
+            | ((self.frame == self.end) as u64) << 39
+            | ((self.fx * 255.).min(255.) as u64) << 56
+    }
+    pub fn next(&mut self, tr: &mut Transport, rate: u32, meter_decay: f32) -> Stereo {
+        let step = 1. / (self.rate * 0.008);
+        slide(&mut self.gate, if self.running { 1. } else { 0. }, step);
+        self.gate = self.gate.min((self.end - self.frame) as f32 * step);
+        if self.gate == 0. {
+            self.fx = 0.;
+            for ch in &mut self.status {
+                ch.level = 0;
+            }
+            if self.clearing {
+                self.clear();
+            }
+            tr.dub_play(false);
+            return [0.; 2];
+        }
+        if self.frame >= self.boundary {
+            self.on_beat();
+        }
+        let finishing = self.blend.finish;
+        self.blend.advance(self.frame);
+        if finishing && !self.blend.finish {
+            // A kept Ghost must survive replacement of the outgoing memory.
+            if self.kind == Gesture::Ghost && !self.ghost_in_saved && self.len > 0 {
+                std::mem::swap(&mut self.saved, &mut self.ghost.audio);
+                self.ghost_in_saved = true;
+            }
+            std::mem::swap(&mut self.ghost, &mut self.candidate);
+            self.ghost_missing = false;
+        }
+        let col = ((self.written as f64 * 512. / self.beat) as usize).min(511);
+        for k in 0..4 {
+            slide(&mut self.smoothed[k], self.trims[k] as f32 * 0.01, step);
+        }
+        let (tracks, _) = tr.next(rate);
+        let mut bed = [0.; 2];
+        for i in 0..2 {
+            let mut peak = 0f32;
+            let [lo, mid, hi] = self
+                .blend
+                .bands
+                .map(|p| if i == 0 { (1. - p).sqrt() } else { p.sqrt() });
+            for c in 0..2 {
+                let x = tracks[i][c];
+                let bass = lp(&mut self.bass[i][c], x, self.alpha[0]);
+                let body = lp(&mut self.upper[i][c], x, self.crossover);
+                let sample = self.smoothed[i * 2]
+                    * (hi * x + (mid - hi) * body + (lo * self.smoothed[i * 2 + 1] - mid) * bass);
+                peak = peak.max(sample.abs());
+                bed[c] += 0.77 * sample;
+                // Capture only the outgoing contribution after band gains and trims.
+                if self.blend.finish
+                    && i == usize::from(!self.blend.target_b)
+                    && self.blend.moves[1].is_some_and(|m| self.frame >= m.start)
+                    && !self.frozen
+                {
+                    self.candidate_audible |= sample.abs() > 1e-7;
+                    self.candidate.audio[self.written][c] = 0.77 * sample;
+                    self.candidate.peaks[col] =
+                        self.candidate.peaks[col].max((sample.abs() * 308.) as u8);
+                    self.candidate.len = self.written + 1;
+                }
+            }
+            self.peak[i] = (self.peak[i] * meter_decay).max(peak);
+            self.status[i] = ChannelStatus {
+                fader: (self.trims[2 * i] as f32 * mid).round() as u8,
+                bass_eq: (self.trims[2 * i + 1] as f32 * lo).round() as u8,
+                fader_open: self.trims[2 * i] > 0 && lo + mid + hi > 0.,
+                level: (self.peak[i] * 100.).min(100.) as u8,
+            };
+        }
+        let mut filtered = [0.; 2];
+        for c in 0..2 {
+            let high = bed[c] - lp(&mut self.hp[c], bed[c], self.alpha[1]);
+            filtered[c] = lp(&mut self.color[c], high, self.alpha[2]);
+        }
+        self.record[self.written] = filtered;
+        self.recording[col] =
+            self.recording[col].max((filtered[0].abs().max(filtered[1].abs()) * 400.) as u8);
+        let bin = ((self.written as f64 * 8. / self.beat) as usize).min(7);
+        self.bins[bin] = self.bins[bin].max(filtered[0].abs().max(filtered[1].abs()));
+        self.written += 1;
+        slide(&mut self.fade, if self.clearing { 0. } else { 1. }, step);
+        if self.clearing && self.fade == 0. {
+            self.wipe();
+            self.tape.reset();
+            self.clearing = false;
+            self.fx = 0.;
+            if let Some(kind) = self.after_clear.take() {
+                self.trigger(kind);
+            }
+        }
+        let mut answer = self.answer();
+        let key = bed[0].abs().max(bed[1].abs());
+        let wash = self.kind == Gesture::Bloom && self.launch.is_some();
+        self.bloom_active |= wash;
+        let cloud = if self.bloom_active {
+            self.bloom.process(if wash { answer } else { [0.; 2] }, key)
+        } else {
+            [0.; 2]
+        };
+        if wash {
+            answer = [0.; 2];
+        }
+        let mut send = [0.; 2];
+        for c in 0..2 {
+            slide(
+                &mut self.reply[c],
+                answer[c],
+                if self.launch.is_none() { step } else { 2. },
+            );
+            send[c] = self.pulse * filtered[c] * 1.3 + self.reply[c] * 0.83;
+        }
+        self.pulse = (self.pulse - 1. / (self.rate * 0.36)).max(0.);
+        let tail = self.tape.process(send, key);
+        let mut result = [0.; 2];
+        self.fx *= meter_decay;
+        for c in 0..2 {
+            let fx = (self.reply[c] + 1.26 * tail[c] + 1.45 * cloud[c]) * self.fade;
+            self.fx = self.fx.max(fx.abs());
+            let x = (bed[c] + fx) * self.gate * 0.55;
+            result[c] = if x.abs() <= 0.8 {
+                x
+            } else {
+                x.signum() * (0.8 + 0.19 * ((x.abs() - 0.8) / 0.19).tanh())
+            };
+        }
+        self.frame += 1;
+        if self.frame >= self.end {
+            self.running = false;
+            self.clear();
+            self.gate = 0.;
+            tr.dub_play(false);
+        }
+        result
+    }
+}
+// Shared by the sampler and ANSI scope. Phase is measured in beats within a bar.
+pub(crate) fn slice(kind: Gesture, shape: usize, phase: f64) -> (f64, f32) {
+    let (divisions, source) = match kind {
+        Gesture::Scatter => (4., SCATTER[shape].get((phase * 4.) as usize)),
+        Gesture::Bloom => {
+            let p = phase.fract();
+            let speed = [0.5, 0.75, 1., 1.25][shape];
+            let pos = (phase * speed).fract();
+            let env = ramp(0., 0.08, pos) * (1. - ramp(0.82, 1., pos));
+            return (
+                pos,
+                env * (0.6 + 0.28 * (std::f64::consts::TAU * p).sin() as f32),
+            );
+        }
+        Gesture::Ghost => (2., GHOST[shape].get((phase * 2.) as usize)),
+        Gesture::Tape => (2., PATTERNS[shape].get((phase * 2.) as usize)),
+    };
+    let Some(&v) = source else { return (0., 0.) };
+    if v == 0 {
+        return (0., 0.);
+    }
+    let p = (phase * divisions).fract();
+    let env = ramp(0., 0.018, p) * (1. - ramp(0.82, 1., p));
+    (
+        (p + (v - 1) as f64) / divisions,
+        env * if phase * divisions < 1. { 0.65 } else { 0.53 },
+    )
+}
+const SCATTER: [[usize; 16]; 4] = [
+    [1, 0, 3, 2, 0, 4, 0, 1, 2, 0, 0, 3, 0, 4, 2, 0],
+    [3, 1, 0, 4, 0, 2, 1, 0, 0, 4, 0, 3, 2, 0, 1, 4],
+    [2, 0, 0, 1, 3, 0, 4, 2, 0, 3, 1, 0, 4, 0, 0, 1],
+    [4, 3, 2, 0, 1, 0, 0, 2, 4, 0, 3, 1, 0, 0, 2, 3],
+];
+const GHOST: [[usize; 8]; 4] = [
+    [1, 2, 0, 0, 0, 1, 0, 0],
+    [2, 1, 0, 0, 2, 0, 0, 0],
+    [1, 0, 0, 2, 0, 0, 1, 2],
+    [2, 0, 1, 0, 0, 2, 0, 0],
+];
+const PATTERNS: [[usize; 8]; 4] = [
+    [1, 2, 0, 1, 0, 2, 0, 0],
+    [1, 0, 2, 0, 1, 2, 0, 1],
+    [1, 2, 0, 0, 0, 1, 2, 0],
+    [2, 0, 1, 2, 0, 0, 1, 0],
+];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn late_recall_preserves_source_and_resolved_rhythm() {
+        for rate in [44100, 48000, 96000] {
+            let mut d = Dub::new(rate, 125323);
+            d.throw();
+            d.bins = [0.35; 8];
+            d.written = d.boundary;
+            d.record[..d.written].fill([0.3, -0.5]);
+            d.frame = d.boundary;
+            d.on_beat();
+            assert_eq!(d.launch, Some(1));
+            let shape = d.shape;
+            d.throw();
+            d.frame = d.boundary;
+            d.on_beat();
+            assert_ne!(d.shape, shape);
+            let signature = (d.trace, d.shape);
+            for _ in 0..11 {
+                d.frame = d.boundary;
+                d.on_beat();
+            }
+            assert!(d.launch.is_none());
+            assert!(d.len > 0);
+            d.keep();
+            for _ in 0..3 {
+                d.frame = d.boundary;
+                d.on_beat();
+            }
+            assert!(d.held);
+            assert_eq!(d.launch, Some(16));
+            assert_eq!((d.trace, d.shape), signature);
+            d.frame += (d.beat * 0.25) as usize;
+            assert!(d.answer()[0] > 0.);
+            d.keep();
+            assert!(d.launch.is_none());
+            for _ in 0..8 {
+                d.frame = d.boundary;
+                d.on_beat();
+            }
+            d.keep();
+            assert!(!d.recall);
+        }
+    }
+    #[test]
+    fn silent_capture_cannot_recall_an_old_sample() {
+        let mut d = Dub::new(48000, 125323);
+        d.throw();
+        d.keep();
+        d.on_beat();
+        assert!(d.empty && d.launch.is_none() && !d.recall);
+    }
+}
+
+#[test]
+fn band_changes_are_independent_and_reversible() {
+    let mut d = Dub::new(48000, 125323);
+    d.blend();
+    d.frame = (d.beat * 9.) as usize;
+    d.tick = 9;
+    d.blend.advance(d.frame);
+    let initial = d.blend.bands;
+    assert_eq!(initial, [0., 0.35, 0.85]);
+    d.steer(false);
+    d.frame += 24000;
+    d.blend.advance(d.frame);
+    assert_eq!(d.blend.bands, [0., 0.25, 0.85]);
+    d.steer(true);
+    d.frame += 24000;
+    d.blend.advance(d.frame);
+    assert_eq!(d.blend.bands, initial);
+    d.highs(false);
+    d.frame += 24000;
+    d.blend.advance(d.frame);
+    assert_eq!(d.blend.bands, [0., 0.35, 0.75]);
+    d.swap();
+    let start = d.blend.moves[0].unwrap().start;
+    d.blend.advance(start - 1);
+    assert_eq!(d.blend.bands[0], 0.);
+    d.blend.advance(start + 24000);
+    assert_eq!(d.blend.bands, [1., 0.35, 0.75]);
+    d.cancel_blend();
+    d.blend.advance(start * 3);
+    assert_eq!(d.blend.bands, [1., 0.35, 0.75]);
+}
+
+#[test]
+fn tap_at_boundary_waits_for_the_new_beat() {
+    let mut d = Dub::new(48000, 120000);
+    d.frame = d.boundary;
+    d.trigger(Gesture::Tape);
+    d.bins.fill(0.5);
+    d.on_beat();
+    assert!(d.pending && d.launch.is_none());
+    d.frame = d.boundary;
+    d.bins.fill(0.25);
+    d.written = 24000;
+    d.on_beat();
+    assert_eq!(d.launch, Some(2));
+}
+#[test]
+fn kept_bars_read_the_same_samples() {
+    let mut d = Dub::new(48000, 120000);
+    d.len = 24000;
+    d.kind = Gesture::Tape;
+    for i in 0..d.len {
+        d.saved[i] = [i as f32; 2];
+    }
+    for i in 0..96000 {
+        d.launch = Some(4);
+        d.frame = 96000 + i;
+        let first = d.answer();
+        d.launch = Some(400);
+        d.frame = 9600000 + i;
+        assert_eq!(first, d.answer(), "frame {i}");
+    }
+}
+#[test]
+fn retrigger_waits_for_fade_and_steering_respects_finish() {
+    let mut d = Dub::new(48000, 120000);
+    d.running = true;
+    d.gate = 1.;
+    d.fade = 0.7;
+    d.clear();
+    d.trigger(Gesture::Scatter);
+    assert!(d.clearing && d.after_clear == Some(Gesture::Scatter));
+    assert_eq!(d.fade, 0.7);
+    d.blend();
+    d.blend();
+    d.steer(false);
+    assert!(d.blend.finish && d.blend.target_b);
+    d.blend.advance(95999);
+    assert_eq!(d.blend.bands, [0.; 3]);
+}

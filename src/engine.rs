@@ -70,6 +70,15 @@ impl RollSlice {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    DubToggle,
+    Playground,
+    Throw(Gesture),
+    Keep,
+    Clear,
+    Blend,
+    Steer(bool),
+    Highs(bool),
+    SwapBass,
     Capture { displayed_frame: u64 },
     Halve,
     Queue,
@@ -248,7 +257,11 @@ impl Snapshot {
     }
 }
 
+pub(crate) mod dub;
+pub use dub::Gesture;
 pub struct Engine {
+    dub: Option<Box<dub::Dub>>,
+    spare: Option<Box<dub::Dub>>,
     grid: Grid,
     local: Option<Transport>,
     a: Vec<f32>,
@@ -278,6 +291,10 @@ impl Engine {
         let a_fader = if local.is_some() { 0 } else { 100 };
         Self {
             grid,
+            dub: None,
+            spare: local
+                .as_ref()
+                .map(|_| Box::new(dub::Dub::new(grid.sample_rate, 20_000))),
             local,
             a,
             b,
@@ -307,7 +324,18 @@ impl Engine {
         self.state
     }
 
+    pub(crate) fn publish(&self, p: &crate::Panel) {
+        if let Some(d) = &self.dub {
+            d.publish(p);
+        }
+    }
+    pub(crate) fn dub_info(&self) -> u64 {
+        self.dub.as_ref().map_or(0, |d| d.snapshot())
+    }
     pub fn channel_status(&self) -> [ChannelStatus; 2] {
+        if let Some(d) = &self.dub {
+            return d.status;
+        }
         std::array::from_fn(|index| self.channels[index].status())
     }
 
@@ -343,7 +371,8 @@ impl Engine {
         let channel = &mut self.channels[index];
         let positions = local.positions();
         let position = positions[index];
-        if self.stop_left.is_some()
+        if self.dub.is_some()
+            || self.stop_left.is_some()
             || samples.is_empty()
             || position.armed
             || positions[1 - index].armed
@@ -367,6 +396,9 @@ impl Engine {
 
     /// Returns false if cueing would interrupt playback or a pending launch.
     pub fn cue(&mut self, deck: Deck) -> bool {
+        if self.dub.is_some() {
+            return false;
+        }
         if let Some(local) = &mut self.local
             && self.stop_left.is_none()
         {
@@ -396,6 +428,47 @@ impl Engine {
             return;
         }
 
+        if command == Command::Playground && self.dub.is_none() {
+            if let Some(tr) = &mut self.local {
+                match tr.start_pair(self.grid.sample_rate) {
+                    Ok((tempo, end)) => {
+                        let mut d = self.spare.take().unwrap();
+                        d.begin(tempo, end);
+                        self.dub = Some(d);
+                    }
+                    Err(reason) => tr.notice = Some(reason),
+                }
+            }
+            return;
+        }
+        if let Some(d) = &mut self.dub {
+            if d.exiting || (d.frame == d.end && command != Command::Playground) {
+                return;
+            }
+            match command {
+                Command::Playground => {
+                    d.running = false;
+                    d.exiting = true;
+                }
+                Command::DubToggle if d.frame < d.end => {
+                    d.running = !d.running;
+                    if d.running {
+                        self.local.as_mut().unwrap().dub_play(true);
+                    }
+                }
+                Command::Throw(kind) => d.trigger(kind),
+                Command::Keep => d.keep(),
+                Command::Clear => d.clear(),
+                Command::Blend => d.blend(),
+                Command::Steer(b) => d.steer(b),
+                Command::Highs(b) => d.highs(b),
+                Command::SwapBass => d.swap(),
+                Command::Fader(deck, step) => step.apply(&mut d.trims[deck as usize * 2]),
+                Command::BassEq(deck, step) => step.apply(&mut d.trims[deck as usize * 2 + 1]),
+                _ => {}
+            }
+            return;
+        }
         if let Command::Cue(deck) = command {
             self.cue(deck);
             return;
@@ -478,14 +551,33 @@ impl Engine {
             return [0.0; 2];
         }
 
-        let ([a, b], click) = if let Some(local) = &mut self.local {
-            local.next(self.grid.sample_rate)
+        if self.dub.as_ref().is_some_and(|d| d.finished_exit()) {
+            self.spare = self.dub.take();
+            let tr = self.local.as_mut().unwrap();
+            tr.cue(Deck::A);
+            tr.cue(Deck::B);
+            // Discard any residual pre-performance EQ without changing mixer settings.
+            for ch in &mut self.channels {
+                ch.low = [0.; 2];
+                ch.peak = 0.;
+            }
+        }
+        let mut sample = if let Some(d) = &mut self.dub {
+            d.next(
+                self.local.as_mut().unwrap(),
+                self.grid.sample_rate,
+                self.mixer.meter_decay,
+            )
         } else {
-            (self.demo_inputs(), 0.0)
+            let ([a, b], click) = if let Some(local) = &mut self.local {
+                local.next(self.grid.sample_rate)
+            } else {
+                (self.demo_inputs(), 0.0)
+            };
+            let a = self.channels[0].process(a, self.mixer);
+            let b = self.channels[1].process(b, self.mixer);
+            std::array::from_fn(|index| MIX_GAIN * (a[index] + b[index] + click))
         };
-        let a = self.channels[0].process(a, self.mixer);
-        let b = self.channels[1].process(b, self.mixer);
-        let mut sample = std::array::from_fn(|index| MIX_GAIN * (a[index] + b[index] + click));
         if let Some(left) = &mut self.stop_left {
             *left -= 1;
             let gain = *left as f32 / self.grid.fade as f32;
