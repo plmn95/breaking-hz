@@ -17,6 +17,9 @@ impl Pair {
         Self::with_b(14000.)
     }
     fn with_b(b: f32) -> Self {
+        Self::with_gap(b, None)
+    }
+    fn with_gap(b: f32, theft: Option<bool>) -> Self {
         let mut engine = Engine::local(Grid::new(8000));
         let mut lib = Library::new(None);
         lib.focus = Focus::Playback;
@@ -27,6 +30,21 @@ impl Pair {
             for n in 0..frames {
                 let mut sample = [0i16; 2];
                 sample[i] = ((n as f32 * 0.43).sin() * [14000., b][i]) as i16;
+                if i == 0 && theft.is_some() && (41000..42000).contains(&n) {
+                    sample[i] = (26000. * (n as f32 * 2.1).sin()) as i16;
+                }
+                if i == 1
+                    && let Some(theft) = theft
+                {
+                    let bass = 11000. * (n as f32 * 0.06).sin();
+                    let high = 8000. * (n as f32 * 2.1).sin();
+                    let landing = 20200 + 8 * 4800;
+                    sample[i] = if (landing..landing + 2400).contains(&n) {
+                        if theft { bass as i16 } else { 0 }
+                    } else {
+                        (bass + high) as i16
+                    };
+                }
                 for x in sample {
                     wav.extend(x.to_le_bytes());
                 }
@@ -379,4 +397,30 @@ fn master_key_and_keep_queue_in_compact_mode() {
     assert!(p.render()[7].contains("Keep queued"));
     p.advance(BEAT);
     assert!(p.render()[7].contains("Kept"));
+}
+
+#[test]
+fn compact_finish_names_and_catch_follow_the_audible_answer() {
+    for (theft, name) in [(false, "Dub Exchange"), (true, "Rhythm Theft")] {
+        let mut p = Pair::with_gap(14000., Some(theft));
+        for key in [' ', '3', '3'] {
+            p.tap(Char(key));
+        }
+        let lines = p.render();
+        assert!(lines[5].contains(&format!("{name} → B")));
+        assert!(lines[7].contains("Armed"));
+        p.advance(8 * BEAT + 100);
+        p.tap(Char('7'));
+        let lines = p.render();
+        assert!(lines[7].contains("2 Catch"));
+        assert!(lines[8].contains(['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']));
+        p.tap(Char('2'));
+        p.advance(4 * BEAT);
+        assert!(p.render()[7].contains("2 Release"));
+        p.tap(Char('2'));
+        assert!(p.render()[7].contains("2 Catch"));
+        p.tap(KeyCode::Esc);
+        p.advance(100);
+        assert!(!p.render()[7].contains(name));
+    }
 }
