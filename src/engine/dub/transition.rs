@@ -111,7 +111,7 @@ impl Dub {
         let dest = self.destination();
         self.suggestion = Some(self.choose(tr, Pace::Smart, dest));
     }
-    fn destination(&self) -> bool {
+    pub(super) fn destination(&self) -> bool {
         if self.blend.open {
             self.blend.target_b
         } else {

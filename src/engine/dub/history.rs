@@ -9,6 +9,7 @@ pub(in crate::engine) struct History {
     release: bool,
     finish: bool,
     bridge: Option<(Stereo, usize)>,
+    bridge_on_release: bool,
     fade: usize,
     last: Stereo,
 }
@@ -23,6 +24,7 @@ impl History {
             release: false,
             finish: false,
             bridge: None,
+            bridge_on_release: false,
             last: [0.; 2],
             fade: (rate as usize / 250).max(1),
         }
@@ -104,6 +106,9 @@ impl History {
         if let Some((at, len)) = self.seam
             && frame + 1 == at
         {
+            // A pause can leave the last recorded sample partway through
+            // a fade. Bridge back to full-level live audio only in that case.
+            self.bridge_on_release = gate < 1.;
             self.remaining = len;
         }
         sample
@@ -151,12 +156,17 @@ impl Dub {
         let h = &mut self.history;
         let (at, len) = h.seam.unwrap();
         if h.remaining == len {
-            h.bridge = Some((h.audio[(at - 1) % h.audio.len()], 0));
+            // The live gate is applied below. The recorded sample at the
+            // seam already includes it, so start from the pre-gate output.
+            h.bridge = Some((h.last, 0));
         }
         let sample = h.smooth(h.audio[(at - h.remaining) % h.audio.len()]);
         h.remaining -= 1;
         if h.remaining == 0 {
             if h.release {
+                if h.bridge_on_release {
+                    h.bridge = Some((h.last, 0));
+                }
                 let finish = h.finish;
                 h.disarm();
                 if finish {

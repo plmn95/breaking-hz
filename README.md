@@ -201,10 +201,11 @@ While live, **Tip** shows a suggestion that updates each bar. The loader
 measures bass, mid and treble energy on the selected WAV timeline,
 including drift correction. The player compares half-bar windows on
 both matched records for up to two bars on each side of a downbeat.
-It also compares the first sixteenth of each beat across two bars on
-each side. A stray kick can survive a breakdown, so it checks whether
-the pulse persists across a majority of beats. It checks the bright
-attacks on odd and even beats separately to catch a new backbeat.
+It also compares the first quarter of each beat (a sixteenth note)
+across two bars on each side. A stray kick can survive a breakdown, so
+the player checks whether the pulse persists across a majority of beats.
+It checks bright attacks on odd and even beats separately to catch a
+new backbeat.
 Watch for incoming bass, fading outgoing bass, midrange space or a rhythm
 change. A clear, sustained bass change takes priority over a brighter
 percussion change. The countdown separates the bass swap from the point
@@ -241,8 +242,9 @@ waits for two complete live bars after entry or Clear. It needs room to
 resume before either record ends. Press **L** again or **H** while armed
 to stay live in Hold.
 
-During Repeat, the waveforms and meters follow the captured stereo mix,
-including trims, effects and mastering. A short ramp smooths each wrap.
+During Repeat, you hear the captured stereo mix with trims, effects and
+mastering. The waveforms show each source at its replay position. The
+meters replay their recorded levels. A short ramp smooths each wrap.
 Both live sources and the sampler wait at the seam. Steering, trims,
 master changes and sampler commands are locked. **Space** pauses replay.
 Press **L** to release at the next wrap or **Enter** to release and start
