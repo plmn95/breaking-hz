@@ -1,6 +1,6 @@
 # breaking-hz
 
-Terminal DJ instrument for macOS and Linux. Deck A starts with a breakbeat and
+Terminal DJ instrument for macOS and Linux. In demo mode, deck A starts with a breakbeat and
 deck B holds a bassline. Both are original, redistributable demo loops
 synthesized by the project before playback. They run at 120 BPM in 4/4 and
 start on a downbeat. The MIT License covers the source and both generated loops.
@@ -23,11 +23,26 @@ or SIGTERM also stops playback.
 With a default audio output device available, open a terminal at least
 36 columns wide and 12 rows high.
 
+Install both native commands from this checkout. They share the same app
+and settings. No shell aliases are needed.
+
 ```sh
-cargo run --locked
+cargo install --path . --locked
+breakinghz
+breaking-hz "/path/to/music folder"
+breakinghz --demo
 ```
 
-## Controls
+**Migration** — Starting either command without arguments now opens the
+[local browser](#play-local-wavs). Local mode stays silent until you press
+Play. Use `--demo` for the previous automatic breakbeat start. From source,
+use `cargo run --locked` for the browser or the following for the demo.
+
+```sh
+cargo run --locked -- --demo
+```
+
+## Demo controls
 
 | Key | Action |
 | --- | --- |
@@ -71,7 +86,22 @@ targets the following bar.
 cargo run --locked -- "/path/to/music folder"
 ```
 
-The browser lists WAVs in that folder by filename. It accepts stereo 16-bit
+An explicit folder takes priority over the last folder the browser opened
+successfully. If neither is available, browsing starts in the current
+directory. If a saved drive is unavailable, the browser shows a notice and keeps its
+path for the next launch unless you open another folder. The browser remembers
+the absolute path in `last-folder` next to the `prep` directory described
+below. Demo mode leaves this setting alone.
+
+The browser shows the current path, child folders marked `[DIR]` and WAVs
+sorted by name. Open a folder with Enter or go up with Backspace, even
+from an empty folder. Going up highlights the folder you left. If a folder
+cannot open, the previous list and selection stay in place. While a folder
+opens, moving the selection, editing the filter or choosing a WAV keeps
+the displayed list. Browsing leaves playback, queued starts and pending
+loads alone.
+
+The player accepts stereo 16-bit
 PCM, including 44.1 kHz files, and converts both channels to the output
 device's sample rate. Tracks play to the end and then stop.
 The loader analyzes the WAV and builds its waveform in the background.
@@ -80,10 +110,12 @@ Long tracks can take several seconds to load and must fit in memory.
 | Key | Action |
 | --- | --- |
 | Tab | Open or close the browser |
-| / | Search WAV filenames |
+| / | Filter folder and WAV names |
 | Enter / Esc | Return from search to results |
 | ↑ / ↓ | Select a result |
-| 1 / 2 | Load the selection into A / B from results |
+| Enter | Open the selected folder from results |
+| Backspace | Go up one folder from results |
+| 1 / 2 | Load the selected WAV into A / B from results |
 | A / J | Play or pause A / B at the current position |
 | S / K | Stop and return A / B to its cue |
 | D / L | Queue A / B against the playing deck, or press again to cancel |
@@ -214,7 +246,7 @@ The first successful load in a session sets its fader to 100. Later loads
 start at zero. Lower a playing deck's fader to zero and let the fade finish
 before cueing or replacing it. Cancel a queued launch with D or L
 before replacing either deck or cueing its reference. If the audio engine refuses a load,
-the browser returns to the same selection. An unreadable or unsupported WAV
+the browser keeps its current selection. An unreadable or unsupported WAV
 leaves its assigned deck untouched.
 
 ### Rehearse a three-track handoff

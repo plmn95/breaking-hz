@@ -1,4 +1,4 @@
-use breaking_hz::local::{BeatGrid, Stereo};
+use crate::local::{BeatGrid, Stereo};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 

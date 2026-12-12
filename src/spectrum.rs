@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::os::raw::{c_int, c_ulong};
 
-use breaking_hz::local::{BeatGrid, Stereo};
+use crate::local::{BeatGrid, Stereo};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 

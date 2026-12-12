@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::time::Duration;
 
-use breaking_hz::engine::{BEATS, BPM, ChannelStatus, Command, Deck, Grid, Snapshot, Step};
+use crate::engine::{BEATS, BPM, ChannelStatus, Command, Deck, Grid, Snapshot, Step};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};

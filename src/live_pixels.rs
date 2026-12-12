@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::sync::{Arc, mpsc};
 
-use breaking_hz::local::BeatGrid;
+use crate::local::BeatGrid;
 
 use crate::spectrum::{Palette, Spectrum, Viewport, base64, pixel_size, png};
 
@@ -306,7 +306,7 @@ impl VisualHistory {
         &mut self,
         now: cpal::StreamInstant,
         rate: u32,
-        fallback: [breaking_hz::local::TrackPosition; 2],
+        fallback: [crate::local::TrackPosition; 2],
     ) -> [f64; 2] {
         while self.points.len() > 2 && self.points[1].playback <= now {
             self.points.pop_front();

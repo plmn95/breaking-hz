@@ -1,5 +1,5 @@
 //! Offline tempo suggestions. All periods below are in 5 ms envelope ticks.
-use breaking_hz::local::Stereo;
+use crate::local::Stereo;
 
 const HZ: usize = 200;
 
