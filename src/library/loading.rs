@@ -33,7 +33,14 @@ impl Choice {
         channels: [ChannelStatus; 2],
         rate: u32,
     ) -> Vec<Line<'static>> {
-        let marker = |source| if self.selected == source { ">" } else { " " };
+        let option = |source, label: &str, detail: &str| {
+            let (marker, style) = if self.selected == source {
+                (">", chrome::selected())
+            } else {
+                (" ", rail(ICE))
+            };
+            Line::styled(format!("{marker} {label} · {detail}"), style)
+        };
         let drift = |changed| {
             if changed {
                 "drift adjusted"
@@ -47,35 +54,41 @@ impl Choice {
             None => "  Cue at Grid Start".into(),
         };
         vec![
-            format!("Deck {} · Choose grid    Ctrl+C Quit", deck_name(deck)).into(),
+            Line::styled(
+                format!("Deck {} · Choose grid    Ctrl+C Quit", deck_name(deck)),
+                rail(DECK[deck as usize]),
+            ),
             name.to_owned().into(),
-            format!("{} Automatic · {}", marker(Source::Automatic), self.bar).into(),
+            option(Source::Automatic, "Automatic", self.bar),
             timing(self.automatic, rate).into(),
             format!("  {} · No saved cue", drift(self.auto_drift)).into(),
-            format!(
-                "{} Saved · {}",
-                marker(Source::Saved),
+            option(
+                Source::Saved,
+                "Saved",
                 if self.different_curves {
                     "different drift curve"
                 } else {
                     drift(self.saved_drift)
-                }
-            )
-            .into(),
+                },
+            ),
             timing(self.saved, rate).into(),
-            cue.into(),
+            Line::styled(cue, AMBER),
             "Automatic is for this load only".into(),
-            "↑↓ Select   Enter Load   Esc Cancel".into(),
-            format!(
-                "A  Q/W Vol {:3}   E/R Low {:3}",
-                channels[0].fader, channels[0].bass_eq
-            )
-            .into(),
-            format!(
-                "B  U/I Vol {:3}   O/P Low {:3}",
-                channels[1].fader, channels[1].bass_eq
-            )
-            .into(),
+            Line::styled("↑↓ Select   Enter Load   Esc Cancel", rail(AMBER)),
+            Line::styled(
+                format!(
+                    "A  Q/W Vol {:3}   E/R Low {:3}",
+                    channels[0].fader, channels[0].bass_eq
+                ),
+                rail(DECK[0]),
+            ),
+            Line::styled(
+                format!(
+                    "B  U/I Vol {:3}   O/P Low {:3}",
+                    channels[1].fader, channels[1].bass_eq
+                ),
+                rail(DECK[1]),
+            ),
         ]
     }
 }

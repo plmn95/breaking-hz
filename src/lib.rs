@@ -1,4 +1,5 @@
 mod analysis;
+mod chrome;
 pub mod demo;
 pub mod engine;
 mod folders;
