@@ -1,3 +1,5 @@
+mod loading;
+use loading::{Choice, LoadEvent, Source};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
@@ -80,13 +82,16 @@ fn format_bpm(bpm: u32) -> String {
     (f64::from(bpm) / 1000.0).to_string()
 }
 
+const UNREADABLE_PREP: &str = "Saved prep unreadable. Open Prep";
+
 struct TrackView {
     name: String,
     length: usize,
     wave: LocalWave,
     spectrum: Option<std::sync::Arc<Spectrum>>,
     prep: Option<Prep>,
-    saved_prep: Option<Prep>,
+    saved_record: Option<(Prep, Vec<i32>)>,
+    temporary: bool,
     drift: Vec<i32>,
     suggestion: Option<u32>,
     record: Option<PathBuf>,
@@ -100,7 +105,7 @@ struct Prepared {
 }
 
 enum LoadStage {
-    Decoding(Receiver<std::io::Result<Prepared>>),
+    Decoding(Receiver<LoadEvent>, Option<Choice>),
     Installing(Box<TrackView>),
 }
 
@@ -454,6 +459,7 @@ impl Library {
             && height >= 18
             && self.graphics
             && self.live_pixels
+            && !self.choosing()
             && !self.detail_classic
             && self.help_scroll.is_none()
             && matches!(self.focus, Focus::Playback)
@@ -576,6 +582,16 @@ impl Library {
         }
     }
 
+    // Never intercept Enter or arrows while another editor or Help owns them.
+    fn choosing(&self) -> bool {
+        matches!(self.focus, Focus::Playback | Focus::Results)
+            && self.help_scroll.is_none()
+            && matches!(
+                self.loading.as_ref().map(|l| &l.stage),
+                Some(LoadStage::Decoding(_, Some(_)))
+            )
+    }
+
     fn key(&mut self, key: KeyEvent, rate: u32, commands: &mut Producer<Command>) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
@@ -586,6 +602,31 @@ impl Library {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
+            return false;
+        }
+        let choosing = self.choosing();
+        if choosing
+            && let Some(Loading {
+                deck,
+                stage: LoadStage::Decoding(_, pending),
+                ..
+            }) = &mut self.loading
+        {
+            let choice = pending.as_mut().unwrap();
+            match key.code {
+                KeyCode::Esc => {
+                    self.notice = format!("{} load cancelled", deck_name(*deck));
+                    self.loading = None;
+                }
+                KeyCode::Enter => {
+                    let _ = choice.reply.send(choice.selected);
+                    *pending = None;
+                }
+                KeyCode::Up | KeyCode::Left => choice.selected = Source::Automatic,
+                KeyCode::Down | KeyCode::Right => choice.selected = Source::Saved,
+                KeyCode::Char(c) => return self.mixer_key(c, commands),
+                _ => {}
+            }
             return false;
         }
         if let Some(scroll) = &mut self.help_scroll {
@@ -718,6 +759,10 @@ impl Library {
             }
             return false;
         }
+        self.mixer_key(character, commands)
+    }
+
+    fn mixer_key(&mut self, character: char, commands: &mut Producer<Command>) -> bool {
         let Some((action, deck)) = BINDINGS.iter().find_map(|&(action, _, keys)| {
             keys.iter()
                 .position(|&key| key == character.to_ascii_uppercase())
@@ -725,6 +770,9 @@ impl Library {
         }) else {
             return false;
         };
+        if self.choosing() && !matches!(action, Action::Volume(_) | Action::LowEq(_)) {
+            return false;
+        }
         self.folder_notice.clear();
         let command = match action {
             Action::Volume(step) => Command::Fader(deck, step),
@@ -787,8 +835,15 @@ impl Library {
                                 anchor,
                                 cue: track.prep.and_then(|p| p.cue),
                             };
-                            if Self::apply_prep(track, deck, prep, rate, commands, &mut self.notice)
-                            {
+                            if Self::apply_prep(
+                                track,
+                                deck,
+                                prep,
+                                rate,
+                                commands,
+                                &mut self.notice,
+                                false,
+                            ) {
                                 view.input = None;
                             }
                         }
@@ -960,7 +1015,12 @@ impl Library {
                 None
             }
             KeyCode::Char('y' | 'Y') if track.prep.is_some() => {
-                if track.prep == track.saved_prep {
+                if !track.temporary
+                    && track
+                        .saved_record
+                        .as_ref()
+                        .is_some_and(|(p, d)| Some(*p) == track.prep && *d == track.drift)
+                {
                     self.notice = "No unsaved prep changes".into();
                     return;
                 }
@@ -973,7 +1033,15 @@ impl Library {
                 self.notice = "Audio busy. Try again.".into();
             }
         } else if let Some(prep) = edit {
-            Self::apply_prep(track, deck, prep, rate, commands, &mut self.notice);
+            Self::apply_prep(
+                track,
+                deck,
+                prep,
+                rate,
+                commands,
+                &mut self.notice,
+                matches!(code, KeyCode::Char('y' | 'Y')),
+            );
         }
     }
 
@@ -984,6 +1052,7 @@ impl Library {
         rate: u32,
         commands: &mut Producer<Command>,
         notice: &mut String,
+        explicit: bool,
     ) -> bool {
         let Some(grid) = prep.engine(rate, track.length) else {
             *notice = "Grid outside track or BPM range".into();
@@ -992,12 +1061,11 @@ impl Library {
         let current = track
             .record
             .as_deref()
-            .and_then(|path| match Prep::read(path) {
-                Ok(prep) => Some(prep),
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Some(None),
-                Err(_) => None,
-            });
-        if current.is_some_and(|current| current != track.saved_prep) {
+            .and_then(|path| Prep::read_record(path).ok());
+        if current
+            .as_ref()
+            .is_some_and(|current| current != &track.saved_record)
+        {
             *notice = "Prep changed. Reload this track".into();
             return false;
         }
@@ -1012,15 +1080,22 @@ impl Library {
             track.bar_label = "Manual";
         }
         track.prep = Some(prep);
+        if track.temporary && !explicit {
+            *notice = "In memory. Y replaces saved prep".into();
+            return true;
+        }
         let saved = current.is_some()
             && track
                 .record
                 .as_deref()
                 .is_some_and(|path| prep.save_record(path, &track.drift).is_ok());
         if saved {
-            track.saved_prep = Some(prep);
+            track.saved_record = Some((prep, track.drift.clone()));
+            track.temporary = false;
         }
-        *notice = if !saved {
+        *notice = if track.record.is_none() && track.read_notice == UNREADABLE_PREP {
+            "In memory. Repair Prep and reload"
+        } else if !saved {
             "Save failed. Check folder. Y retry"
         } else if grid.cue == LaunchCue::Incompatible {
             "Cue off grid. Seek and press C"
@@ -1055,79 +1130,9 @@ impl Library {
         let directory = self.record_directory.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new().spawn(move || {
-            let prepared = std::fs::read(path).and_then(|bytes| {
-                let mut samples = decode_wav(&bytes, rate)?;
-                let record = directory
-                    .as_deref()
-                    .map(|directory| record_path(directory, &bytes));
-                let mut read_notice = String::new();
-                let mut drift = Vec::new();
-                let saved_prep = record
-                    .as_deref()
-                    .and_then(|path| match Prep::read_record(path) {
-                        Ok(Some((prep, offsets))) => {
-                            drift = offsets;
-                            Some(prep)
-                        }
-                        Ok(None) => None,
-                        _ => {
-                            read_notice = "Saved prep unreadable. Open Prep".into();
-                            None
-                        }
-                    });
-                if !drift.is_empty() && !crate::pulse::stabilize(&mut samples, rate, &drift) {
-                    return Err(std::io::Error::other("Invalid saved drift correction"));
-                }
-                let prep = saved_prep.filter(|prep| prep.engine(rate, samples.len()).is_some());
-                if prep != saved_prep {
-                    read_notice = "Saved prep unreadable. Open Prep".into();
-                }
-                let mut bar_label = "Saved";
-                let mut prep = prep;
-                let mut suggestion = crate::tempo::estimate(&samples, rate);
-                if saved_prep.is_none()
-                    && read_notice.is_empty()
-                    && let Some((bpm, anchor, offsets)) = crate::pulse::detect(&samples, rate)
-                {
-                    let adjusted = crate::pulse::stabilize(&mut samples, rate, &offsets);
-                    if adjusted {
-                        drift = offsets;
-                    }
-                    suggestion = Some(bpm);
-                    let anchor = crate::pulse::kick_phase(&samples, rate, bpm, anchor);
-                    let shift = crate::pulse::downbeat(&samples, rate, bpm, anchor);
-                    bar_label = if shift.is_some() {
-                        "Auto 4/4"
-                    } else {
-                        "Check beat 1"
-                    };
-                    let anchor = anchor + shift.unwrap_or(0) as f64 * 60000.0 / f64::from(bpm);
-                    prep = Some(Prep {
-                        bpm,
-                        anchor,
-                        cue: None,
-                    });
-                    let timing = if adjusted { " · drift adjusted" } else { "" };
-                    read_notice = format!("{bar_label} · grid starts at {anchor:.3}s{timing}");
-                }
-                Ok(Prepared {
-                    view: TrackView {
-                        name: worker_name,
-                        length: samples.len(),
-                        wave: LocalWave::new(&samples, rate),
-                        spectrum: Some(std::sync::Arc::new(Spectrum::new(&samples, rate))),
-                        prep,
-                        saved_prep,
-                        drift,
-                        suggestion,
-                        record,
-                        read_notice,
-                        bar_label,
-                    },
-                    samples,
-                })
-            });
-            let _ = sender.send(prepared);
+            let prepared = std::fs::read(path)
+                .and_then(|bytes| loading::prepare(bytes, worker_name, directory, rate, &sender));
+            let _ = sender.send(LoadEvent::Ready(prepared));
         });
         if worker.is_err() {
             self.notice = format!("{} load failed: WAV reader", deck_name(deck));
@@ -1138,7 +1143,7 @@ impl Library {
         self.loading = Some(Loading {
             deck,
             name,
-            stage: LoadStage::Decoding(receiver),
+            stage: LoadStage::Decoding(receiver, None),
         });
     }
 
@@ -1152,8 +1157,13 @@ impl Library {
             return;
         };
         let failure = match load.stage {
-            LoadStage::Decoding(ref receiver) => match receiver.try_recv() {
-                Ok(Ok(prepared)) => {
+            LoadStage::Decoding(ref receiver, ref mut pending) => match receiver.try_recv() {
+                Ok(LoadEvent::Choose(choice)) => {
+                    *pending = Some(choice);
+                    self.loading = Some(load);
+                    return;
+                }
+                Ok(LoadEvent::Ready(Ok(prepared))) => {
                     let grid = prepared
                         .view
                         .prep
@@ -1165,7 +1175,7 @@ impl Library {
                     }
                     "Audio load queue is busy".into()
                 }
-                Ok(Err(error)) => error.to_string(),
+                Ok(LoadEvent::Ready(Err(error))) => error.to_string(),
                 Err(TryRecvError::Disconnected) => "WAV reader stopped".into(),
                 Err(TryRecvError::Empty) => {
                     self.loading = Some(load);
@@ -1244,7 +1254,11 @@ impl Library {
             },
         };
         let mut lines = vec![
-            Line::from(format!("{} Prep · {}", deck_name(view.deck), track.name)),
+            Line::from(if track.temporary {
+                format!("{} Prep · Y replaces grid and cue", deck_name(view.deck))
+            } else {
+                format!("{} Prep · {}", deck_name(view.deck), track.name)
+            }),
             Line::from(grid_line),
             Line::from(format!("Launch Cue {cue}")),
             Line::from(format!(
@@ -1283,7 +1297,7 @@ impl Library {
                 area.width,
             )));
             lines.push(Line::from(format!(
-                "Default {:.3}s · Enter Save · Esc",
+                "Default {:.3}s · Enter Apply · Esc",
                 view.input_anchor
             )));
         } else {
@@ -1372,6 +1386,11 @@ impl Library {
             "pitch. Nudge while synced.".into(),
             String::new(),
             "Prepare a loaded track".into(),
+            "On grid conflicts use ↑↓ and Enter.".into(),
+            "Esc cancels. Automatic is temporary.".into(),
+            "Saved keeps its cue and drift.".into(),
+            "In temporary Prep, Y replaces both".into(),
+            "the saved grid and cue.".into(),
             "Auto grid for steady 4/4, 95–155.".into(),
             "Check beat 1 and drift by ear.".into(),
             "Weak pulse? Set a manual grid.".into(),
@@ -1423,6 +1442,16 @@ impl Library {
             return;
         }
 
+        if self.choosing()
+            && let Some(Loading {
+                deck,
+                name,
+                stage: LoadStage::Decoding(_, Some(choice)),
+            }) = &self.loading
+        {
+            frame.render_widget(Paragraph::new(choice.lines(*deck, name, channels)), area);
+            return;
+        }
         if let Focus::Prep(view) = &self.focus {
             self.draw_prep(frame, view, rate, positions[view.deck as usize]);
             return;
@@ -1711,7 +1740,8 @@ mod tests {
                 anchor: anchor as f64 / f64::from(rate),
                 cue: None,
             }),
-            saved_prep: None,
+            saved_record: None,
+            temporary: false,
             drift: vec![],
             suggestion: None,
             record: None,
@@ -2151,7 +2181,14 @@ mod tests {
         deck: Deck,
         rate: u32,
     ) -> bool {
-        install_while(library, engine, deck, rate, |_| {})
+        install_while(
+            library,
+            engine,
+            deck,
+            rate,
+            |_| {},
+            |_| panic!("Unexpected grid choice"),
+        )
     }
     fn install_while(
         library: &mut Library,
@@ -2159,6 +2196,7 @@ mod tests {
         deck: Deck,
         rate: u32,
         mut render: impl FnMut(&mut crate::engine::Engine),
+        mut choose: impl FnMut(&mut Library),
     ) -> bool {
         let (mut loads, mut requests) = RingBuffer::new(1);
         let (mut replies, mut results) = RingBuffer::new(1);
@@ -2167,7 +2205,16 @@ mod tests {
         let (deck, mut samples, grid) = loop {
             render(engine);
             library.poll_load(rate, &mut loads, &mut results);
+            if library.choosing() {
+                assert!(requests.pop().is_err());
+                choose(library);
+                if library.loading.is_none() {
+                    assert!(requests.pop().is_err());
+                    return false;
+                }
+            }
             if let Ok(request) = requests.pop() {
+                assert!(request.0 == deck);
                 break request;
             }
             assert!(std::time::Instant::now() < deadline);
@@ -2208,6 +2255,21 @@ mod tests {
         assert!(engine.track_positions()[0].bpm_milli.abs_diff(125350) < 100);
         assert!(!path.exists());
 
+        let track = library.tracks[0].as_ref().unwrap();
+        let auto = track.prep.unwrap();
+        let auto_bar = track.bar_label;
+        let with_cue = Prep {
+            anchor: auto.anchor + 1e-10,
+            cue: Some(auto.anchor + auto.bar_seconds()),
+            ..auto
+        };
+        with_cue.save(&path).unwrap();
+        assert!(install(&mut library, &mut engine, Deck::B, 8000));
+        assert!(library.tracks[1].as_ref().unwrap().prep == Some(with_cue));
+        let (mut commands, mut receive) = RingBuffer::new(8);
+        let mut press = |lib: &mut Library, code| {
+            assert!(!lib.key(KeyEvent::new(code, KeyModifiers::NONE), 8000, &mut commands));
+        };
         let prep = Prep {
             bpm: 120000,
             anchor: 0.25,
@@ -2216,9 +2278,23 @@ mod tests {
         let offsets = [0, 10, 20, 30, 40, 50, 60];
         for drift in [&offsets[..], &[]] {
             prep.save_record(&path, drift).unwrap();
-            assert!(install(&mut library, &mut engine, Deck::A, 8000));
+            let mut prompted = false;
+            assert!(install_while(
+                &mut library,
+                &mut engine,
+                Deck::A,
+                8000,
+                |_| {},
+                |lib| {
+                    prompted = true;
+                    press(lib, KeyCode::Down);
+                    press(lib, KeyCode::Enter);
+                }
+            ));
+            assert!(prompted);
             let track = library.tracks[0].as_ref().unwrap();
             assert!(track.prep == Some(prep));
+            assert_eq!(track.bar_label, "Saved");
             assert_eq!(track.drift, drift);
             // The curve consumes 801 input frames per 800 output frames.
             let expected = if drift.is_empty() {
@@ -2228,6 +2304,137 @@ mod tests {
             };
             assert_eq!(track.length, expected);
         }
+        // Identical native grid, different applied drift.
+        with_cue.save_record(&path, &offsets).unwrap();
+        engine.command(Command::Play(Deck::A));
+        let previous = library.revisions;
+        assert!(!install_while(
+            &mut library,
+            &mut engine,
+            Deck::B,
+            8000,
+            |e| {
+                e.render_stereo(16, |_| {});
+                assert!(e.track_positions()[0].playing);
+            },
+            |lib| {
+                let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        lib.draw(frame, 8000, lib.positions, [ChannelStatus::default(); 2])
+                    })
+                    .unwrap();
+                let screen = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>();
+                for text in [
+                    "Deck B",
+                    "Beat.wav",
+                    "> Automatic",
+                    auto_bar,
+                    "Saved",
+                    "drift adjusted",
+                    "only with Saved",
+                    "Esc Cancel",
+                ] {
+                    assert!(screen.contains(text), "{screen}");
+                }
+                let (mut quit_commands, _) = RingBuffer::new(1);
+                assert!(lib.key(
+                    KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                    8000,
+                    &mut quit_commands
+                ));
+                for c in "12ajzmdl/?f;".chars() {
+                    press(lib, KeyCode::Char(c));
+                }
+                assert!(receive.pop().is_err());
+                press(lib, KeyCode::Char('w'));
+                assert!(matches!(
+                    receive.pop(),
+                    Ok(Command::Fader(Deck::A, Step::Up))
+                ));
+                lib.focus = Focus::Search;
+                press(lib, KeyCode::Char('B'));
+                press(lib, KeyCode::Enter);
+                assert_eq!(lib.query, "B");
+                assert!(lib.choosing());
+                lib.help_scroll = Some(0);
+                press(lib, KeyCode::Esc);
+                assert!(lib.choosing());
+                press(lib, KeyCode::Esc);
+            }
+        ));
+        assert_eq!(library.revisions, previous);
+        assert!(engine.track_positions()[0].cursor > 0);
+        assert!(library.tracks[1].as_ref().unwrap().prep == Some(with_cue));
+        assert!(install_while(
+            &mut library,
+            &mut engine,
+            Deck::B,
+            8000,
+            |_| {},
+            |lib| {
+                press(lib, KeyCode::Enter);
+            }
+        ));
+        let track = library.tracks[1].as_ref().unwrap();
+        assert!(track.temporary && track.prep == Some(auto));
+        assert_eq!(track.bar_label, auto_bar);
+        assert_eq!(track.length, audio.len());
+        assert!(track.drift.is_empty());
+        press(&mut library, KeyCode::Char(';'));
+        press(&mut library, KeyCode::Char('.'));
+        assert!(matches!(receive.pop(), Ok(Command::Prepare(Deck::B, _))));
+        assert!(Prep::read_record(&path).unwrap() == Some((with_cue, offsets.to_vec())));
+        with_cue
+            .save_record(&path, &[0, 10, 20, 30, 40, 50, 61])
+            .unwrap();
+        press(&mut library, KeyCode::Char('y'));
+        assert!(library.notice.contains("Reload"));
+        assert!(receive.pop().is_err());
+        with_cue.save_record(&path, &offsets).unwrap();
+        press(&mut library, KeyCode::Char('y'));
+        let (updated, curve) = Prep::read_record(&path).unwrap().unwrap();
+        assert_eq!(updated.anchor, auto.anchor + 0.01);
+        assert!(updated.cue.is_none() && curve.is_empty());
+        assert!(!library.tracks[1].as_ref().unwrap().temporary);
+    }
+
+    #[test]
+    fn malformed_record_survives_manual_edits_and_retry() {
+        let folder = sandbox("broken-prep");
+        let mut wav = wav_header(32000);
+        wav.extend([0; 32000]);
+        std::fs::write(folder.0.join("Quiet.wav"), &wav).unwrap();
+        let mut library = Library::open(folder.0.clone()).unwrap();
+        let state = folder.0.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let path = record_path(&state, &wav);
+        let invalid = "v2 120000 0 - 0 invalid";
+        std::fs::write(&path, invalid).unwrap();
+        library.record_directory = Some(state);
+        let mut engine = crate::engine::Engine::local(crate::engine::Grid::new(8000));
+        assert!(install(&mut library, &mut engine, Deck::A, 8000));
+        assert!(library.notice.contains("unreadable"));
+        let (mut commands, mut receive) = RingBuffer::new(4);
+        for code in [
+            KeyCode::Char('f'),
+            KeyCode::Char('t'),
+            KeyCode::Char('1'),
+            KeyCode::Char('2'),
+            KeyCode::Char('0'),
+            KeyCode::Enter,
+            KeyCode::Char('y'),
+        ] {
+            library.key(KeyEvent::new(code, KeyModifiers::NONE), 8000, &mut commands);
+        }
+        assert!(matches!(receive.pop(), Ok(Command::Prepare(Deck::A, _))));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
     }
 
     #[test]
@@ -2259,7 +2466,8 @@ mod tests {
             rate,
             |engine| {
                 engine.render_stereo(64, |frame| assert_eq!(frame, [0.125; 2]));
-            }
+            },
+            |_| panic!("Suggestion alone must not trigger a choice")
         ));
         engine.render_stereo(64, |frame| assert_eq!(frame, [0.125; 2]));
         engine.command(Command::Arm(Deck::B));
@@ -2613,7 +2821,8 @@ mod tests {
                 anchor: 0.0,
                 cue: None,
             }),
-            saved_prep: None,
+            saved_record: None,
+            temporary: false,
             drift: vec![],
             suggestion: None,
             record: None,
