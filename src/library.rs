@@ -317,6 +317,7 @@ impl Library {
         let _restore_mouse = RestoreMouse;
         let mut pixels = PrepPixels::default();
         let mut live = LivePixels::new();
+        let mut tape = crate::live_pixels::Tape::default();
         let mut next_live = Instant::now();
         let mut history = VisualHistory::default();
         let mut next_pixels = Instant::now();
@@ -360,6 +361,7 @@ impl Library {
             let size = terminal.size()?;
             if previous_size.replace(size) != Some(size) {
                 live.clear()?;
+                tape.clear()?;
                 pixels.clear()?;
                 next_live = Instant::now();
                 next_pixels = next_live;
@@ -367,6 +369,7 @@ impl Library {
             let live_visible = self.show_live_pixels(size.width, size.height);
             if !live_visible {
                 live.clear()?;
+                tape.clear()?;
             }
             if !self.show_pixels(size.width, size.height) {
                 pixels.clear()?;
@@ -376,7 +379,12 @@ impl Library {
                 .draw(|frame| self.draw(frame, rate, positions, channels))?
                 .area;
             if self.show_live_pixels(area.width, area.height) && Instant::now() >= next_live {
-                let rows = Self::live_rows(area.height);
+                let layout = if self.scene.state != 0 {
+                    scene::stage(area.width, area.height)
+                } else {
+                    None
+                };
+                let rows = layout.map_or_else(|| Self::live_rows(area.height), |l| l.rows);
                 let grids: [Option<BeatGrid>; 2] = self.tracks.each_ref().map(|track| {
                     let prep = track.as_ref()?.prep?;
                     Some(BeatGrid::new(
@@ -392,15 +400,19 @@ impl Library {
                     let mut view =
                         self.mix_view(index, track, position, rate, grids[index].as_ref());
                     view.cursor = audible_cursors[index];
+                    if layout.is_some() {
+                        view.palette = [Palette::DeckA, Palette::DeckB][index];
+                    }
                     Some(LiveLane {
                         wave: track.spectrum.as_ref()?,
                         view,
                         track_revision: self.revisions[index],
                         advancing: position.playing,
-                        y: 4 + index as u16 * (3 + rows),
+                        y: layout.map_or(4 + index as u16 * (3 + rows), |l| l.deck_y(index as u16)),
                     })
                 });
                 live.show(lanes, area.width, rows)?;
+                self.scene.show_tape(&mut tape, layout)?;
                 next_live = advance_frame(next_live, Duration::from_nanos(16_666_667));
             }
             if self.show_pixels(size.width, size.height)
@@ -481,7 +493,13 @@ impl Library {
         width >= 36
             && height >= 18
             && self.graphics
-            && !self.scene.active()
+            && (!self.scene.active()
+                || (self.scene.state != 0
+                    && scene::stage(width, height).is_some()
+                    && self
+                        .tracks
+                        .iter()
+                        .all(|t| t.as_ref().is_some_and(|t| t.spectrum.is_some()))))
             && self.live_pixels
             && !self.choosing()
             && !self.detail_classic

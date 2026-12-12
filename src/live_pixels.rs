@@ -367,3 +367,73 @@ fn cleanup_reclaims_staged_and_visible_strips_once() {
     }
     assert!(live.lanes.iter().all(|lane| lane.pending.is_none()));
 }
+
+#[derive(Default)]
+pub(crate) struct Tape(Option<(u16, u16, u16, u32, usize)>);
+impl Tape {
+    pub fn show(
+        &mut self,
+        cols: u16,
+        y: u16,
+        rows: u16,
+        revision: u32,
+        shape: usize,
+        peak: impl Fn(f64) -> f32,
+    ) -> io::Result<()> {
+        let key = (cols, y, rows, revision, shape);
+        if self.0 == Some(key) {
+            return Ok(());
+        }
+        let width = (cols as usize * 10).min(2048);
+        let height = rows as usize * 18;
+        let mut rgb = vec![0; (width * 3 + 1) * height];
+        for x in 0..width {
+            let n = peak((x as f64 + 0.5) / width as f64).sqrt();
+            for j in 0..height {
+                let d = ((j as f32 + 0.5) * 2. / height as f32 - 1.).abs();
+                let color = if d < n * 0.94 {
+                    [255, (127. + 94. * d) as u8, (25. + 112. * d) as u8]
+                } else if x * 8 % width < 8 {
+                    [106, 76, 45]
+                } else if d < 1.5 / height as f32 {
+                    [69, 50, 37]
+                } else {
+                    [13, 14, 23]
+                };
+                let offset = j * (width * 3 + 1) + 1 + x * 3;
+                rgb[offset..offset + 3].copy_from_slice(&color);
+            }
+        }
+        filter_rows(&mut rgb, width);
+        let payload = base64(&png(&rgb, width, height)?);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"\x1b[?2026h\x1b7");
+        if self.0.is_some() {
+            delete(&mut bytes, 906)?;
+        }
+        upload(&mut bytes, 906, &payload)?;
+        write!(
+            bytes,
+            "\x1b[{};1H\x1b_Ga=p,i=906,p=1,c={cols},r={rows},z=-1,C=1,q=2;\x1b\\\x1b8\x1b[?2026l",
+            y + 1
+        )?;
+        let mut out = io::stdout().lock();
+        out.write_all(&bytes)?;
+        out.flush()?;
+        self.0 = Some(key);
+        Ok(())
+    }
+    pub fn clear(&mut self) -> io::Result<()> {
+        if self.0.take().is_some() {
+            let mut out = io::stdout().lock();
+            delete(&mut out, 906)?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+impl Drop for Tape {
+    fn drop(&mut self) {
+        let _ = self.clear();
+    }
+}

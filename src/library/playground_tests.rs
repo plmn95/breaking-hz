@@ -300,3 +300,58 @@ fn muted_outgoing_deck_leaves_no_ghost_and_trim_survives() {
     assert!(p.engine.track_positions().iter().all(|d| !d.playing));
     assert_eq!(p.faders(), [100, 0]);
 }
+
+#[test]
+fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
+    let mut pair = Pair::new();
+    pair.lib.graphics = true;
+    pair.lib.live_pixels = true;
+    pair.lib.detail_classic = false;
+    for (w, h) in [(72, 24), (88, 30), (210, 58), (36, 12)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|frame| {
+            pair.lib.draw(
+                frame,
+                8000,
+                pair.engine.track_positions(),
+                pair.engine.channel_status(),
+            )
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        assert!(rows.iter().any(|r| r.contains("Scatter")));
+        if let Some(stage) = scene::stage(w, h) {
+            assert!(pair.lib.show_live_pixels(w, h));
+            for i in 0..2 {
+                let top = stage.deck_y(i);
+                assert_eq!(buf[(w / 4, top)].symbol(), "│");
+                assert!(rows[usize::from(top + stage.rows + 1)].contains("Low EQ"));
+            }
+        } else {
+            assert!(!pair.lib.show_live_pixels(w, h));
+        }
+    }
+}
+
+#[test]
+fn ghost_can_remember_audio_below_one_display_step() {
+    let mut p = Pair::with_b(32.);
+    p.tap(Char(' '));
+    for _ in 0..2 {
+        p.tap(Char('3'));
+        p.advance(BEAT * 9);
+        p.tap(Char('3'));
+        p.advance(BEAT * 13);
+    }
+    assert_eq!(p.faders(), [100, 0]);
+    p.tap(Char('7'));
+    p.advance(BEAT * 2);
+    assert!(p.render()[7].contains("Answer"));
+    let mut peak = 0f32;
+    p.engine
+        .render_stereo(BEAT * 2, |s| peak = peak.max(s[1].abs()));
+    assert!(peak > 1e-6, "quiet Ghost peak {peak}");
+}

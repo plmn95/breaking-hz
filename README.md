@@ -161,9 +161,9 @@ least one beat after its cue. Both fade to a stop when either track ends.
 | T | Fade out and return both decks to Grid Start in the ordinary mixer |
 
 Try **Space**, then **3**. The first bar of the blend brings in highs
-and some mids, then holds until you steer or finish. The percentages
-show B’s share of each band. Watch the named destination before pressing
-**3** again. After the handoff, **3** opens the return blend. Manual
+and some mids, then holds until you steer or finish. The cyan and pink bars show each deck’s share of the lows, mids and highs.
+Compact mode shows B’s percentages. Watch the named destination before pressing
+**3** again. Steering locks during the finish. After the handoff, **3** opens the return blend. Manual
 trims persist through handoffs. Leaving restores the mixer settings.
 
 Tap **1**, **5** or **6** during a blend to sample what you hear from
