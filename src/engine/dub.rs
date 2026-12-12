@@ -131,6 +131,8 @@ pub(super) struct Dub {
     figure: Option<Figure>,
     theft_cutoff: f32,
     impact: Option<usize>,
+    roll_hit: Stereo,
+    roll_duck: f32,
     repeat: Vec<Stereo>,
     repeat_power: [f32; 4],
     repeat_start: usize,
@@ -204,6 +206,8 @@ impl Dub {
             figure: None,
             theft_cutoff: 1. - (-std::f32::consts::TAU * 1300. / rate as f32).exp(),
             impact: None,
+            roll_hit: [0.; 2],
+            roll_duck: 0.,
             repeat: vec![[0.; 2]; 4 * n.div_ceil(4)],
             repeat_power: [0.; 4],
             repeat_start: 0,
@@ -327,6 +331,8 @@ impl Dub {
     }
     fn reset(&mut self) {
         self.sweeps = Default::default();
+        self.roll_hit = [0.; 2];
+        self.roll_duck = 0.;
         self.after_clear = None;
         self.wipe();
         self.tape.reset();
@@ -624,7 +630,14 @@ impl Dub {
         };
         let planned = self.plan.as_ref().map(|p| p.figure);
         let auto = planned.or(self.figure);
+        // Bits 27 and 31 report the pickup stage while Rhythm Theft is armed.
+        let stage = self
+            .plan
+            .as_ref()
+            .map_or(0, |p| p.stage(self.frame, self.beat));
         let data = bands[0]
+            | (stage & 1) << 27
+            | (stage >> 1) << 31
             | bands[1] << 8
             | bands[2] << 16
             | (b.open as u64) << 24
@@ -909,6 +922,7 @@ impl Dub {
             self.sample_answer(outgoing);
             self.launch_if_due();
         }
+        let roll = self.roll(outgoing, step);
         let mut answer = self.answer();
         let key = bed[0].abs().max(bed[1].abs());
         let wash = self.figure.is_none() && self.kind == Gesture::Bloom && self.launch.is_some();
@@ -929,11 +943,12 @@ impl Dub {
                 if self.launch.is_none() { step } else { 2. },
             );
             let amount = match self.figure {
-                Some(Figure::Theft(_)) => 0.09,
+                Some(Figure::Theft(_)) => 0.68,
                 Some(Figure::Exchange(_)) => 1.25,
                 None => 0.83,
             };
-            send[c] = self.pulse * filtered[c] * 1.3 + self.reply[c] * amount;
+            send[c] =
+                self.pulse * filtered[c] * 1.3 + self.reply[c] * amount + self.roll_hit[c] * 0.26;
         }
         self.pulse = (self.pulse - 1. / (self.rate * 0.36)).max(0.);
         let tail = self.tape.process(send, key);
@@ -941,7 +956,9 @@ impl Dub {
         let mut mix = [0.; 2];
         self.fx *= meter_decay;
         for c in 0..2 {
-            let fx = pickup[c] + (self.reply[c] + 1.26 * tail[c] + 1.45 * cloud[c]) * self.fade;
+            let fx = roll[c]
+                + pickup[c]
+                + (self.reply[c] + 1.26 * tail[c] + 1.45 * cloud[c]) * self.fade;
             self.fx = self.fx.max(fx.abs());
             mix[c] = bed[c] + fx;
         }

@@ -7,6 +7,8 @@ pub(super) struct Plan {
     tick: usize,
     length: usize,
     power: f32,
+    roll_low: Stereo,
+    roll_power: f32,
     low: Stereo,
     top: Stereo,
 }
@@ -45,9 +47,9 @@ impl Figure {
             Self::Exchange(_) => (t * 4., 0.94),
             Self::Theft(_) => {
                 if t < 0.25 {
-                    (t * 8., 1.35)
+                    (t * 8., 1.65)
                 } else {
-                    ((t - 0.3125) * 8., 0.82)
+                    ((t - 0.3125) * 8., 1.12)
                 }
             }
         };
@@ -80,6 +82,8 @@ impl Dub {
             tick: (landing as f64 / self.beat).round() as usize,
             length: (length.round() as usize).max(1),
             power: 0.,
+            roll_low: [0.; 2],
+            roll_power: 0.,
             low: [0.; 2],
             top: [0.; 2],
         });
@@ -177,5 +181,93 @@ impl Plan {
             Figure::Exchange(_) => -0.88 * depth,
             Figure::Theft(_) => 0.78 * depth,
         }
+    }
+}
+
+// Reuse the Drop buffer. The two finishes are mutually exclusive.
+// The roll is a pickup only. Catch owns the separate, later answer.
+impl Plan {
+    pub(super) fn stage(&self, frame: usize, beat: f64) -> u64 {
+        if !matches!(self.figure, Figure::Theft(_)) {
+            return 0;
+        }
+        let left = self.tick as f64 - frame as f64 / beat;
+        if left > 3. || (left <= 2. && self.roll_power < beat as f32 * 0.00001) {
+            0
+        } else if left > 2. {
+            1
+        } else if left > 0.25 {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn roll(
+        &mut self,
+        frame: usize,
+        beat: f64,
+        outgoing: Stereo,
+        buffer: &mut [Stereo],
+        alpha: f32,
+    ) -> (Stereo, f32) {
+        let start = ((self.tick - 3) as f64 * beat).round() as usize;
+        let Some(n) = frame.checked_sub(start) else {
+            return ([0.; 2], 0.);
+        };
+        let t = n as f64 / beat;
+        if t < 0.5 {
+            buffer[n] = std::array::from_fn(|c| {
+                outgoing[c] - lp(&mut self.roll_low[c], outgoing[c], alpha)
+            });
+            self.roll_power += buffer[n].iter().map(|x| x * x).sum::<f32>();
+        }
+        if !(1.0..3.0).contains(&t) || self.roll_power < beat as f32 * 0.00001 {
+            return ([0.; 2], 0.);
+        }
+        // Two eighths, two sixteenths, two thirty-seconds, then air.
+        let span = if t < 2. {
+            0.5
+        } else if t < 2.5 {
+            0.25
+        } else {
+            0.125
+        };
+        let pos = t % span;
+        let env = ramp(0., 0.009, pos) * (1. - ramp(span * 0.68, span, pos));
+        let duck = ramp(1., 1.08, t) * (1. - ramp(2.94, 3., t));
+        let index = (pos * beat) as usize;
+        let gain = if t < 2.75 {
+            env * (0.78 + 0.38 * ramp(1., 2.5, t))
+        } else {
+            0.
+        };
+        (buffer[index].map(|x| x * gain), duck * 0.76)
+    }
+}
+
+impl Dub {
+    pub(super) fn roll(&mut self, outgoing: Stereo, step: f32) -> Stereo {
+        let source = usize::from(!self.blend.target_b);
+        let (hit, duck) = match &mut self.plan {
+            Some(p) if matches!(p.figure, Figure::Theft(_)) && self.impact.is_none() => p.roll(
+                self.frame,
+                self.beat,
+                outgoing,
+                &mut self.repeat,
+                self.alpha[1],
+            ),
+            _ => ([0.; 2], 0.),
+        };
+        let (hit, duck) = if self.trims[2 * source] == 0 {
+            ([0.; 2], 0.)
+        } else {
+            (hit, duck)
+        };
+        slide(&mut self.roll_duck, duck, step);
+        for (x, y) in self.roll_hit.iter_mut().zip(hit) {
+            slide(x, y, if duck > 0. { 2. } else { step });
+        }
+        std::array::from_fn(|c| self.roll_hit[c] - self.roll_duck * outgoing[c])
     }
 }

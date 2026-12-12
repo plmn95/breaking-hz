@@ -322,6 +322,7 @@ fn gap_answers_use_matched_accent_and_different_rendered_rhythms() {
                     Figure::Exchange(3)
                 }
             );
+            let p_figure = p.figure;
             let wait = p.at - d.frame;
             let render = |e: &mut Engine| {
                 peak(e, wait);
@@ -337,7 +338,16 @@ fn gap_answers_use_matched_accent_and_different_rendered_rhythms() {
             };
             assert!(delta(0) > 0.025);
             assert_eq!(delta(1) > delta(3), !theft);
-            assert_eq!(delta(6) > 0.02, !theft);
+            // Both answers now send to tape. Only the return should
+            // remain at the dotted eighth, after the direct taps end.
+            let late = 6 * BEAT / 8;
+            let (pos, gain) = p_figure.slice(1.5 + late as f64 / BEAT as f64);
+            assert!(pos.is_finite() && gain == 0.);
+            assert!(
+                delta(6) > 0.02,
+                "echo peak {} for {p_figure:?} into {dest}",
+                delta(6)
+            );
         }
     }
 }
@@ -488,4 +498,55 @@ fn sweep_removes_the_intended_band_at_device_rates() {
             );
         }
     }
+}
+
+#[test]
+fn theft_roll_accelerates_then_leaves_room_and_does_not_repeat_on_catch() {
+    for dest in 0..2 {
+        let mut e = gap_pair(dest, true);
+        let landing = if dest == 1 { 8 } else { 20 } * BEAT;
+        let start = landing - 2 * BEAT;
+        let wait = start - e.dub.as_ref().unwrap().frame;
+        peak(&mut e, wait);
+        for span in [
+            BEAT / 2,
+            BEAT / 2,
+            BEAT / 4,
+            BEAT / 4,
+            BEAT / 8,
+            BEAT / 8,
+            BEAT / 4,
+        ] {
+            let time = e.dub.as_ref().unwrap().frame;
+            let mut max = 0f32;
+            for _ in 0..span {
+                e.render_stereo(1, |_| {});
+                max = max.max(e.dub.as_ref().unwrap().roll_hit[0].abs());
+            }
+            assert_eq!(
+                max > 0.001,
+                time < landing - BEAT / 4,
+                "frame {time} peak {max}"
+            );
+            assert!(e.dub.as_ref().unwrap().roll_hit[0].abs() < 0.001);
+        }
+        peak(&mut e, 2 * BEAT);
+        e.command(Command::Keep);
+        peak(&mut e, BEAT);
+        let d = e.dub.as_ref().unwrap();
+        assert!(d.held && d.roll_hit == [0.; 2] && d.roll_duck == 0.);
+    }
+}
+
+#[test]
+fn cancelling_theft_mid_roll_releases_the_duck_and_drains_the_hit() {
+    let mut e = gap_pair(1, true);
+    peak(&mut e, 6 * BEAT + BEAT / 8);
+    assert!(e.dub.as_ref().unwrap().roll_duck > 0.7);
+    e.command(Command::Blend);
+    peak(&mut e, 1);
+    assert!(e.dub.as_ref().unwrap().roll_duck > 0.65);
+    peak(&mut e, BEAT / 8);
+    let d = e.dub.as_ref().unwrap();
+    assert!(d.plan.is_none() && d.roll_hit == [0.; 2] && d.roll_duck == 0.);
 }

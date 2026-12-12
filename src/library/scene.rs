@@ -25,7 +25,7 @@ pub(super) const HELP: &[&str] = &[
     "3 Finish over two bars.",
     "Drop repeats before a bass lift.",
     "Dub Exchange echoes into space.",
-    "Rhythm Theft taps a treble gap.",
+    "Rhythm Theft rolls, then taps.",
     "2 Catch repeats the amber figure.",
     "2 releases it. Catch up to two",
     "bars late on the next beat.",
@@ -324,7 +324,10 @@ impl Scene {
             } else if data >> 61 & 1 != 0 {
                 let filter = match f {
                     Figure::Exchange(_) => "Low-pass",
-                    Figure::Theft(_) => "High-pass",
+                    Figure::Theft(_) => {
+                        let stage = ((data >> 27) & 1) | ((data >> 31) & 1) << 1;
+                        ["High-pass", "Lift", "Roll", "Space"][stage as usize]
+                    }
                 };
                 format!("{} · Armed · {filter}", f.name())
             } else {

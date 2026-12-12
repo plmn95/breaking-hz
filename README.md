@@ -179,8 +179,11 @@ accent and the following bar for the landing.
 - **Dub Exchange** rolls off the outgoing highs and echoes an
   accent into a broad dip in the incoming track. Listen for a warm, syncopated echo that ducks under
   the music and trails away.
-- **Rhythm Theft** sweeps the bass out of the outgoing deck and
-  plays two short taps in a gap between high-frequency hits.
+- **Rhythm Theft** lifts the bass out of the outgoing groove. Listen for
+  two eighths, two sixteenths and two thirty-seconds from the same
+  half-beat, then a short rest. A quiet slice skips the roll. Two taps
+  answer in the incoming treble gap with a tape echo. **2** catches
+  just the answer, so the build happens once.
   Both gestures sample the outgoing deck after band mixing
   and trims. Filters cannot isolate individual instruments.
 - **Smooth** crossfades the bass when evidence is weak, the sampler is
