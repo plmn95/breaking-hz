@@ -65,31 +65,39 @@ fn mixer_keys(index: usize, down: usize, up: usize) -> String {
     format!("{}/{}", BINDINGS[down].2[index], BINDINGS[up].2[index])
 }
 
-fn transport_keys(index: usize, position: TrackPosition, width: u16) -> String {
-    BINDINGS[4..8]
-        .iter()
-        .map(|(action, label, keys)| {
-            let label = if position.armed && matches!(action, Action::Arm) {
-                "Cancel"
-            } else if position.playing && matches!(action, Action::Play) {
-                "Pause"
-            } else {
-                label
-            };
-            if width < 43 && matches!(action, Action::Play) {
-                format!(
-                    "{}{}",
-                    keys[index],
-                    if position.playing { "‖" } else { "▶" }
-                )
-            } else if width < 43 && matches!(action, Action::Cue) {
-                format!("{}Cue", keys[index])
-            } else {
-                format!("{} {label}", keys[index])
+fn transport_keys(index: usize, position: TrackPosition, width: u16) -> Line<'static> {
+    let color = DECK[index];
+    let mut keys = Line::default().style(rail(ICE));
+    if width >= 52 {
+        keys.push_span(Span::styled([" A  ", " B  "][index], color));
+    }
+    for (action, label, pair) in &BINDINGS[4..8] {
+        let label = match action {
+            Action::Play if width < 43 => {
+                if position.playing {
+                    "‖"
+                } else {
+                    "▶"
+                }
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            Action::Arm if position.armed => "Cancel",
+            Action::Play if position.playing => "Pause",
+            _ => label,
+        };
+        keys.push_span(chrome::key(pair[index].to_string(), color));
+        if width >= 43
+            || !(matches!(action, Action::Play) || position.armed && matches!(action, Action::Arm))
+        {
+            keys.push_span(" ");
+        }
+        keys.push_span(label);
+        keys.push_span(if width >= 62 { "   " } else { " " });
+    }
+    keys.push_span(chrome::key(BINDINGS[10].2[index].to_string(), color));
+    keys.push_span(if width >= 62 { " Sync   " } else { " Sync " });
+    keys.push_span(chrome::key(mixer_keys(index, 8, 9), color));
+    keys.push_span(if width >= 62 { " ± Nudge" } else { " ±" });
+    keys
 }
 
 fn format_bpm(bpm: u32) -> String {
@@ -111,6 +119,71 @@ struct TrackView {
     record: Option<PathBuf>,
     read_notice: String,
     bar_label: &'static str,
+}
+
+enum Detail {
+    Pixels,
+    Spectrum,
+    Classic,
+}
+
+impl Detail {
+    fn mode(pixels: bool, spectrum: bool) -> Self {
+        if pixels {
+            Self::Pixels
+        } else if spectrum {
+            Self::Spectrum
+        } else {
+            Self::Classic
+        }
+    }
+}
+
+impl TrackView {
+    fn status(&self, position: TrackPosition) -> &'static str {
+        match (
+            position.armed,
+            position.playing,
+            position.reference,
+            position.synced,
+        ) {
+            (true, ..) => "Queued",
+            (_, true, true, true) => "Ref Sync",
+            (_, true, true, false) => "Ref",
+            (_, true, false, true) => "Synced",
+            (_, true, false, false) => "Playing",
+            (_, false, _, true) => "Matched",
+            _ if position.cursor > 0 && position.cursor < self.length => "Paused",
+            _ => "Loaded",
+        }
+    }
+
+    fn append_detail(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        view: &Viewport<'_>,
+        width: u16,
+        rows: u16,
+        color: Color,
+        mode: Detail,
+    ) {
+        let end = lines.len() + usize::from(rows);
+        match (mode, &self.spectrum) {
+            (Detail::Pixels, Some(_)) => {}
+            (Detail::Spectrum, Some(spectrum)) => {
+                lines.extend(spectrum.text(view, width.into(), rows.into()))
+            }
+            _ => lines.extend(self.wave.detail(
+                width,
+                view.frames_per_second,
+                self.length,
+                view.cursor,
+                view.grid,
+                color,
+            )),
+        }
+        lines.resize(end, Line::default());
+    }
 }
 
 struct Prepared {
@@ -226,7 +299,7 @@ impl Library {
             launch_wait: 0,
             detail_page: true,
             scene: Default::default(),
-            detail_spectrum: true,
+            detail_spectrum: false,
         }
     }
 
@@ -387,8 +460,10 @@ impl Library {
                 pixels.clear()?;
             }
             history.collect(&mut timeline);
+            // The reels and pixel strips must wrap on the same audible frame.
+            let audible_cursors = history.cursors(stream.now(), rate, positions);
             let area = terminal
-                .draw(|frame| self.draw(frame, rate, positions, channels))?
+                .draw(|frame| self.draw_at(frame, rate, positions, channels, audible_cursors))?
                 .area;
             if self.show_live_pixels(area.width, area.height) && Instant::now() >= next_live {
                 let layout = if self.scene.state != 0 {
@@ -405,7 +480,7 @@ impl Library {
                         Prep::frame(prep.anchor, rate),
                     ))
                 });
-                let audible_cursors = history.cursors(stream.now(), rate, positions);
+
                 let lanes = std::array::from_fn(|index| {
                     let track = self.tracks[index].as_ref()?;
                     let position = positions[index];
@@ -1464,30 +1539,40 @@ impl Library {
             header,
         );
 
-        let mut lines = [
-            "Load a track",
-            "Esc closes this help screen.",
-            "Tab opens the track list.",
-            "↑↓ picks a folder or WAV.",
-            "Enter opens [DIR]. Backspace up.",
-            "1 loads Deck A. 2 loads Deck B.",
-            "/ searches. Enter shows matches.",
-            "T needs two stopped, gridded WAVs.",
-            "Mixer keys        Deck A Deck B",
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        let heading = |text: &'static str| Line::styled(text, rail(DECK[0]));
+        let mut lines = vec![heading("Load a track")];
         lines.extend(
-            BINDINGS
-                .iter()
-                .map(|(_, action, [a, b])| format!("{action:<20}{a}      {b}")),
+            [
+                "Esc closes this help screen.",
+                "Tab opens the track list.",
+                "↑↓ picks a folder or WAV.",
+                "Enter opens [DIR]. Backspace up.",
+                "1 loads Deck A. 2 loads Deck B.",
+                "/ searches. Enter shows matches.",
+                "T Playground needs both beat grids.",
+            ]
+            .map(Line::from),
         );
+        lines.push(heading("Mixer keys        Deck A Deck B"));
+        lines.extend(BINDINGS.iter().map(|(_, action, [a, b])| {
+            Line::from(vec![
+                Span::raw(format!("{action:<20}")),
+                chrome::key(a.to_string(), DECK[0]),
+                Span::raw("      "),
+                chrome::key(b.to_string(), DECK[1]),
+            ])
+        }));
         let a_arm = BINDINGS[6].2[0];
         let b_arm = BINDINGS[6].2[1];
         let a_grid = BINDINGS[7].2[0];
         let b_grid = BINDINGS[7].2[1];
         lines.extend([
-            String::new(),
+            Line::default(),
+            heading("T Playground"),
+            "Stop both decks and cancel queues.".into(),
+            "Each track needs a grid and a beat".into(),
+            "left after its launch cue.".into(),
+            Line::default(),
             "A/J play or pause each deck.".into(),
             "Z matches A to B. M matches B to A.".into(),
             "During playback Sync snaps to the".into(),
@@ -1499,17 +1584,17 @@ impl Library {
             "Pixels in Ghostty, Rex or Kitty.".into(),
             "Use 36×18 for mixer, 36×15 in Prep.".into(),
             "Rex needs rex and jq on PATH.".into(),
-            "Queue a launch".into(),
+            heading("Queue a launch"),
             "Y chooses next bar or next beat.".into(),
             "Repeat the queue key to cancel.".into(),
             "Starts at launch cue or grid start.".into(),
             "Set both grids and play a deck.".into(),
-            format!("Press {b_arm} for B or {a_arm} for A."),
+            format!("Press {b_arm} for B or {a_arm} for A.").into(),
             "Raise its fader after launch.".into(),
             "Re-pitch matches tempo and changes".into(),
             "pitch. Nudge while synced.".into(),
-            String::new(),
-            "Prepare a loaded track".into(),
+            Line::default(),
+            heading("Prepare a loaded track"),
             "On grid conflicts use ↑↓ and Enter.".into(),
             "Esc cancels. Automatic is temporary.".into(),
             "Saved keeps its cue and drift.".into(),
@@ -1521,7 +1606,7 @@ impl Library {
             "1–4 zoom. P pages or scrolls.".into(),
             "V cells/pixels. N changes colors.".into(),
             "Click or drag overview to seek.".into(),
-            format!("{a_grid} opens A. {b_grid} opens B."),
+            format!("{a_grid} opens A. {b_grid} opens B.").into(),
             "←/→ seek 10 ms. ↑/↓ seek 1 s.".into(),
             "PgUp/PgDn seek 10 s. Home/End jump.".into(),
             "Space plays/pauses. +/- set level.".into(),
@@ -1533,14 +1618,14 @@ impl Library {
             "X clears cue. Y saves or retries.".into(),
             "M toggles the click. Esc exits.".into(),
             "0 makes the nearest beat beat one.".into(),
-            String::new(),
-            "Recover a blocked load".into(),
+            Line::default(),
+            heading("Recover a blocked load"),
             "Lower its fader to zero and wait".into(),
             "for the fade. D/L cancels a queue.".into(),
             "Retry from the same WAV result.".into(),
         ]);
         if self.scene.active() {
-            lines = scene::HELP.iter().map(|s| s.to_string()).collect();
+            lines = scene::HELP.iter().copied().map(Line::from).collect();
         }
         if body.width < 36 {
             frame.render_widget(Paragraph::new("Resize for help. Esc Back"), body);
@@ -1549,18 +1634,25 @@ impl Library {
         let max = lines.len().saturating_sub(usize::from(body.height)) as u16;
         let scroll = self.help_scroll.as_mut().expect("help is open");
         *scroll = (*scroll).min(max);
-        let lines: Vec<_> = lines
-            .into_iter()
-            .map(|text| match text.as_str() {
-                "Load a track"
-                | "Queue a launch"
-                | "Prepare a loaded track"
-                | "Recover a blocked load"
-                | "Mixer keys        Deck A Deck B" => Line::styled(text, rail(DECK[0])),
-                _ => Line::from(text),
-            })
-            .collect();
         chrome::rows(frame, body, lines.into_iter().skip(usize::from(*scroll)));
+    }
+
+    fn playground_hint(&self, positions: [TrackPosition; 2]) -> &'static str {
+        if self.loading.is_some() {
+            "Wait for loading to finish"
+        } else if self.tracks[0].is_none() {
+            "Tab Tracks · 1 Load A"
+        } else if self.tracks[1].is_none() {
+            "Tab Tracks · 2 Load B"
+        } else if positions.iter().any(|p| p.armed) {
+            "Cancel queued starts with D or L"
+        } else if positions.iter().any(|p| p.playing) {
+            "Pause both decks before T"
+        } else if self.tracks.iter().flatten().any(|t| t.prep.is_none()) {
+            "Set both grids in Prep (F or ;)"
+        } else {
+            "Open paused · Space starts both"
+        }
     }
 
     fn remaining(&self, i: usize, pos: TrackPosition, rate: u32) -> usize {
@@ -1571,6 +1663,7 @@ impl Library {
         (track.length.saturating_sub(pos.cursor) as f64 / speed).ceil() as usize
     }
 
+    #[cfg(test)]
     fn draw(
         &mut self,
         frame: &mut Frame,
@@ -1578,23 +1671,34 @@ impl Library {
         positions: [TrackPosition; 2],
         channels: [ChannelStatus; 2],
     ) {
+        self.draw_at(
+            frame,
+            rate,
+            positions,
+            channels,
+            positions.map(|p| p.source_frame()),
+        );
+    }
+
+    fn draw_at(
+        &mut self,
+        frame: &mut Frame,
+        rate: u32,
+        positions: [TrackPosition; 2],
+        channels: [ChannelStatus; 2],
+        audible_cursors: [f64; 2],
+    ) {
         chrome::paint(
             frame,
             channels,
             std::array::from_fn(|i| {
                 let pos = positions[i];
                 if let Some(track) = &self.tracks[i] {
-                    let state = if pos.armed {
-                        "Queued"
-                    } else if pos.playing {
-                        "Playing"
-                    } else {
-                        "Stopped"
-                    };
+                    let state = track.status(pos);
                     chrome::Reel {
                         title: &track.name,
                         status: format!("{state}   {}s left", self.remaining(i, pos, rate)),
-                        seconds: pos.source_frame() / f64::from(rate),
+                        seconds: audible_cursors[i] / f64::from(rate),
                     }
                 } else {
                     chrome::Reel {
@@ -1643,10 +1747,22 @@ impl Library {
         };
         let pixels = self.show_live_pixels(area.width, frame.area().height);
         let deck_height = 2 + wave_rows + u16::from(show_overview);
+        // The cassette already shows empty decks. Give those rows to the library.
+        let deck_rows = self.tracks.each_ref().map(|t| {
+            if browse && t.is_none() {
+                if chrome::has_cassette(frame.area()) {
+                    0
+                } else {
+                    1
+                }
+            } else {
+                deck_height
+            }
+        });
         let [header, a, b, footer] = Layout::vertical([
             Constraint::Length(3),
-            Constraint::Length(deck_height),
-            Constraint::Length(deck_height),
+            Constraint::Length(deck_rows[0]),
+            Constraint::Length(deck_rows[1]),
             Constraint::Min(1),
         ])
         .areas(area);
@@ -1672,116 +1788,138 @@ impl Library {
         };
         let hints = match &self.focus {
             Focus::Search => [
-                input_line("Search > ", &self.query, area.width),
-                "Enter/Esc Results · Ctrl+C Quit".into(),
+                Line::styled(
+                    input_line("Search > ", &self.query, area.width),
+                    rail(AMBER),
+                ),
+                Line::styled("Enter/Esc Results · Ctrl+C Quit", rail(ICE)),
                 if status.is_empty() {
-                    path()
+                    Line::styled(path(), DECK[0])
                 } else {
-                    status.into()
+                    Line::styled(status, AMBER)
                 },
             ],
             Focus::Prep(_) => unreachable!(),
-            Focus::Results => [
-                if area.width >= 72 {
-                    "↑↓ Pick   Enter Open   Backspace Up   / Find   1 Load A  2 Load B   ?".into()
+            Focus::Results => {
+                let wide = area.width >= 72;
+                let keys = if wide {
+                    Line::from(vec![
+                        chrome::key(" TRACKS ", ICE),
+                        Span::raw("  ↑↓ Pick   "),
+                        chrome::key("1", DECK[0]),
+                        Span::raw(" Load A  "),
+                        chrome::key("2", DECK[1]),
+                        Span::raw(" Load B   "),
+                        chrome::key("Enter", ICE),
+                        Span::raw(" Open   "),
+                        chrome::key("/", ICE),
+                        Span::raw(" Find   "),
+                        chrome::key("?", ICE),
+                        Span::raw(" Help"),
+                    ])
+                    .style(rail(ICE))
                 } else if status.is_empty() {
-                    "↑↓ Pick  1 Load A  2 Load B  ? Help".into()
+                    Line::styled("↑↓ Pick  1 Load A  2 Load B  ? Help", rail(AMBER))
                 } else {
-                    "↑↓ Enter Open BS Up /Find 1/2 Load ?".into()
-                },
-                if !status.is_empty() {
-                    status.into()
-                } else if area.width >= 72 {
-                    if self.query.is_empty() {
-                        "Tab Mixer   ? Help   Ctrl+C Quit".into()
-                    } else {
-                        input_line("Tab Mixer   / Filter · ", &self.query, area.width)
-                    }
+                    Line::styled("↑↓ 1 Load A 2 Load B Enter / BS Up ?", rail(AMBER))
+                };
+                let context = if !status.is_empty() {
+                    Line::styled(status, rail(AMBER))
                 } else if !self.query.is_empty() {
-                    input_line("Enter Open BS Up / ", &self.query, area.width)
-                } else {
-                    "Enter Open Backspace Up /Find Tab".into()
-                },
-                path(),
-            ],
-            Focus::Playback => [
-                if area.width >= 69 {
-                    format!(
-                        "T Playground  Tab Tracks / Find Y Next {timing} V {} N {} ? Help ^C",
-                        if pixels {
-                            "Cells"
-                        } else if self.detail_classic && self.graphics {
-                            "Pixels"
-                        } else if self.detail_classic {
-                            "Cells"
-                        } else {
-                            "Classic"
-                        },
-                        self.palette_name()
+                    Line::styled(
+                        input_line(
+                            if wide {
+                                "Tab Mixer   / Filter · "
+                            } else {
+                                "Enter Open BS Up / "
+                            },
+                            &self.query,
+                            area.width,
+                        ),
+                        rail(ICE),
                     )
                 } else {
-                    format!("T Playground Tab Y Next {timing} ? Help")
-                },
-                format!(
-                    "{} Z Sync G/H ±",
-                    transport_keys(0, positions[0], area.width)
-                ),
-                format!(
-                    "{} M Sync [/] ±",
-                    transport_keys(1, positions[1], area.width)
-                ),
-            ],
-        };
-        let mut hints = hints.map(Line::from);
-        hints[0].style = rail(if browse { AMBER } else { ICE });
-        if browse {
-            hints[1].style = rail(if !status.is_empty() { AMBER } else { ICE });
-            hints[2].style = Style::new().fg(
-                if matches!(self.focus, Focus::Search) && !status.is_empty() {
-                    AMBER
-                } else {
-                    DECK[0]
-                },
-            );
-        } else {
-            for i in 0..2 {
-                let line = &mut hints[i + 1];
-                if line.width() + 4 <= usize::from(area.width) {
-                    line.spans.insert(
-                        0,
-                        Span::styled([" A  ", " B  "][i], Style::new().fg(chrome::BG).bg(DECK[i])),
-                    );
-                }
-                line.style = rail(DECK[i]);
+                    Line::styled(
+                        if wide {
+                            " Backspace Up   Tab Mixer   Ctrl+C Quit"
+                        } else {
+                            "Enter Open Backspace Up /Find Tab"
+                        },
+                        rail(ICE),
+                    )
+                };
+                [keys, context, Line::styled(path(), DECK[0])]
             }
-        }
+            Focus::Playback => {
+                let mode = if pixels {
+                    "Cells"
+                } else if self.detail_classic && self.graphics {
+                    "Pixels"
+                } else if self.detail_classic {
+                    "Cells"
+                } else {
+                    "Classic"
+                };
+                let controls = if area.width >= 72 {
+                    Line::from(vec![
+                        chrome::key("T", AMBER),
+                        Span::raw(" Playground  "),
+                        chrome::key("Tab", ICE),
+                        Span::raw(" Tracks  "),
+                        chrome::key("/", ICE),
+                        Span::raw(" Find  "),
+                        chrome::key("Y", ICE),
+                        Span::raw(format!(" {timing}  ")),
+                        chrome::key("V", ICE),
+                        Span::raw(format!(" {mode}  ")),
+                        chrome::key("N", ICE),
+                        Span::raw(format!(" {}  ", self.palette_name())),
+                        chrome::key("?", ICE),
+                        Span::raw(" Help ^C"),
+                    ])
+                } else if footer.height == 1 && !notice.is_empty() {
+                    Line::from(format!("T Playground 2 grids · Tab Y {timing} ?"))
+                } else {
+                    Line::from(format!("T Playground Tab Y {timing} ? Help"))
+                };
+                [
+                    controls.style(rail(ICE)),
+                    transport_keys(0, positions[0], area.width),
+                    transport_keys(1, positions[1], area.width),
+                ]
+            }
+        };
         chrome::rows(frame, header, hints);
 
         for (index, deck_area) in [a, b].into_iter().enumerate() {
+            if deck_area.is_empty() {
+                continue;
+            }
             let label = ["A", "B"][index];
+            if deck_area.height == 1 {
+                chrome::rows(
+                    frame,
+                    deck_area,
+                    [Line::styled(format!(" {label}  Empty"), rail(DECK[index]))],
+                );
+                continue;
+            }
             let color = DECK[index];
             let position = positions[index];
             let mut lines = Vec::new();
             if let Some(track) = &self.tracks[index] {
-                let countdown;
                 let status = if position.armed {
-                    countdown = format!("Queued {:.2}s", self.launch_wait as f64 / f64::from(rate));
-                    &countdown
-                } else if !position.playing && position.synced {
-                    "Matched"
-                } else if !position.playing && position.cursor > 0 && position.cursor < track.length
-                {
-                    "Paused"
-                } else if position.reference && position.synced {
-                    "Ref Sync"
-                } else if position.reference {
-                    "Ref"
-                } else if position.synced {
-                    "Synced"
-                } else if position.playing {
-                    "Playing"
+                    let wait = self.launch_wait as f64 / f64::from(rate);
+                    Span::styled(
+                        if area.width < 50 {
+                            format!("Q{wait:.1}s")
+                        } else {
+                            format!("Queued {wait:.2}s")
+                        },
+                        AMBER,
+                    )
                 } else {
-                    "Loaded"
+                    Span::raw(track.status(position))
                 };
                 let native_bpm = track.prep.map_or(0, |prep| prep.bpm);
                 let effective_bpm = if position.bpm_milli == 0 {
@@ -1803,30 +1941,20 @@ impl Library {
                     &bpm,
                     &track.name,
                     track.bar_label == "Check beat 1",
+                    deck_area.width,
                 ));
                 let grid = track
                     .prep
                     .map(|prep| BeatGrid::new(rate, prep.bpm, Prep::frame(prep.anchor, rate)));
                 let view = self.mix_view(index, track, position, rate, grid.as_ref());
-                if pixels && track.spectrum.is_some() {
-                    lines.resize(lines.len() + usize::from(wave_rows), Line::default());
-                } else if tall && let Some(wave) = &track.spectrum {
-                    lines.extend(wave.text(
-                        &view,
-                        usize::from(deck_area.width),
-                        usize::from(wave_rows),
-                    ));
-                } else {
-                    lines.extend(track.wave.detail(
-                        deck_area.width,
-                        view.frames_per_second,
-                        track.length,
-                        position.source_frame(),
-                        grid.as_ref(),
-                        color,
-                    ));
-                }
-                lines.resize(usize::from(1 + wave_rows), Line::default());
+                track.append_detail(
+                    &mut lines,
+                    &view,
+                    deck_area.width,
+                    wave_rows,
+                    color,
+                    Detail::mode(pixels, tall),
+                );
                 if show_overview {
                     lines.push(track.wave.overview(
                         deck_area.width,
@@ -1846,10 +1974,6 @@ impl Library {
                     .is_some_and(|load| load.deck as usize == index)
                 {
                     "Loading WAV…".into()
-                } else if matches!(self.focus, Focus::Search) {
-                    format!("Enter Results · {} Load {label}", index + 1)
-                } else if browse {
-                    format!("Select WAV · {} Load {label}", index + 1)
                 } else {
                     format!("Tab Tracks · {} Load {label}", index + 1)
                 };
@@ -1878,19 +2002,17 @@ impl Library {
 
         if !browse {
             if footer.height > 0 {
-                let guide = if area.width >= 72 {
-                    "T Playground  ·  Stop both WAVs, check both grids and cancel queues"
-                } else {
-                    "T needs 2 stopped WAVs with grids"
-                };
                 let mut lines = Vec::new();
                 if !notice.is_empty() {
                     lines.push(Line::styled(notice, rail(AMBER)));
                 }
-                lines.push(Line::styled(guide, rail(ICE)));
-                if self.tracks.iter().any(Option::is_some) {
-                    lines.push(Line::from("A / J Play   F / ; Prep   Tab Tracks"));
-                }
+                let hint = self.playground_hint(positions);
+                let label = if area.width >= 50 {
+                    "T Playground  ·  "
+                } else {
+                    "T · "
+                };
+                lines.push(Line::styled(format!("{label}{hint}"), rail(ICE)));
                 chrome::rows(frame, footer, lines);
             }
         } else {
@@ -2154,6 +2276,7 @@ mod tests {
         library.notice = "B load failed: Invalid WAV".into();
         let footer_at_fourteen = display(&mut library, 36, 14, cursor, true);
         assert!(row(&footer_at_fourteen, 13).contains("B load failed: Invalid WAV"));
+        assert!(row(&footer_at_fourteen, 0).contains("T Playground 2 grids"));
         library.focus = Focus::Results;
         library.notice.clear();
 
@@ -3355,8 +3478,11 @@ fn launch_browser_scales_without_losing_selection_or_notices() {
         ] {
             assert!(text.contains(label), "{w} {label}");
         }
-        let x = if h <= 15 { 0 } else { 1 };
+        // Even at 36×12 the empty decks leave space for a bordered list.
+        let x = 1;
         let y = (0..h).find(|&y| b[(x, y)].symbol() == ">").unwrap();
+        assert!(y + 3 < h);
+        assert!(text.contains("Folders & WAVs (1)"));
         assert!(text.contains('…'));
         assert_eq!(b[(x, y)].bg, DECK[0]);
         assert_eq!(b[(w - x - 1, y)].bg, DECK[0]);

@@ -311,6 +311,11 @@ fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
     pair.lib.graphics = true;
     pair.lib.live_pixels = true;
     pair.lib.detail_classic = false;
+    let paused = pair.render_size(72, 24);
+    let silent = paused.last().unwrap();
+    assert!(silent.contains("M -0.0dB") && silent.contains('·') && !silent.contains('▮'));
+    pair.tap(Char(' '));
+    pair.advance(2000);
     for (w, h) in [(72, 24), (88, 30), (210, 58), (36, 12), (36, 28), (72, 24)] {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|frame| {
@@ -343,6 +348,10 @@ fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
         );
         if w >= 72 {
             assert!(bottom.contains("HIGH"));
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("D HIGH") && r.matches('%').count() == 3)
+            );
             assert!(rows.iter().rev().take(3).any(|line| line.contains("A LOW")));
         }
         if let Some(stage) = scene::stage(w, h) {
@@ -684,5 +693,69 @@ fn active_reply_reserves_its_own_lane_before_master_meters() {
         } else {
             assert!((y + 1..37).any(|line| b[(0, line)].fg == AMBER));
         }
+    }
+}
+
+#[test]
+fn deck_status_and_next_action_agree_on_pause() {
+    let mut pair = Pair::new();
+    pair.tap(Char('t'));
+    pair.advance(2000);
+    pair.tap(Char('a'));
+    pair.advance(1200);
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    let b = screen(&mut pair, &mut term);
+    assert!(row(&b, 13).contains("A Pause"));
+    assert!(
+        !b.content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+            .contains("A / J Play")
+    );
+    pair.tap(Char('a'));
+    pair.advance(1000);
+    let b = screen(&mut pair, &mut term);
+    assert!(row(&b, 9).contains("Paused"), "{}", row(&b, 9));
+    assert!(row(&b, 15).contains("A Paused"));
+}
+
+#[test]
+fn compact_strip_reserves_track_and_grid_warning() {
+    let mut pair = Pair::new();
+    pair.tap(Char('t'));
+    pair.advance(2000);
+    let t = pair.lib.tracks[0].as_mut().unwrap();
+    t.name = "Rising Sun.wav".to_owned();
+    t.bar_label = "Check beat 1";
+    let mut term = Terminal::new(TestBackend::new(36, 12)).unwrap();
+    let b = screen(&mut pair, &mut term);
+    let strip = row(&b, 3);
+    assert!(
+        strip.contains("Rising") && strip.contains("beat 1"),
+        "{strip}"
+    );
+}
+
+#[test]
+fn cassette_uses_the_audible_frame_for_each_deck() {
+    let mut pair = Pair::new();
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    for (cursors, expected) in [
+        ([720., 0.], "( ╱ ) ▓▓▒░░▒▓▓ ( ─ )"),
+        ([0., 720.], "( ─ ) ▓▓▒░░▒▓▓ ( ╱ )"),
+    ] {
+        term.draw(|frame| {
+            pair.lib.draw_at(
+                frame,
+                8000,
+                pair.engine.track_positions(),
+                pair.engine.channel_status(),
+                cursors,
+            )
+        })
+        .unwrap();
+        let tape = row(term.backend().buffer(), 9);
+        assert!(tape.contains(expected), "{tape}");
     }
 }

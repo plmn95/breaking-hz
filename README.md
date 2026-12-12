@@ -51,7 +51,9 @@ or **J** to play. Press **Tab** to pick another track. For Playground,
 check both grids in Prep, stop both decks, cancel queued starts and
 press **T** in the mixer.
 
-The deck strips show transport, seconds left and effective BPM. The
+The deck strips show transport, seconds left and effective BPM.
+Waveforms start in deck colors. Press **N** in the mixer or Prep to
+switch between deck colors and the frequency spectrum. The
 quieter waveform below the scrolling detail shows your place in the
 whole track. The next row has volume, low EQ and a peak meter. A moving
 waveform can be silent with the fader down.

@@ -468,3 +468,24 @@ fn demo_reels_and_peaks_wait_for_the_bass_launch() {
         assert_eq!(b[(1, 38)].bg, chrome::RAIL);
     }
 }
+
+#[test]
+fn shortest_roll_turns_the_spindle_before_it_wraps() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    let waves = [Waveform([0.3; WAVE_COLUMNS]), Waveform([0.4; WAVE_COLUMNS])];
+    let mut spindle = |frame| {
+        let state = Snapshot {
+            frame,
+            capture: Some(2),
+            division: 4,
+            ..Default::default()
+        };
+        term.draw(|f| draw(f, Grid::new(8000), &waves, state, Default::default(), false))
+            .unwrap();
+        term.backend().buffer()[(57, 9)].symbol().to_string()
+    };
+    let start = spindle(1);
+    assert_ne!(start, spindle(950));
+    assert_eq!(start, spindle(1001));
+}

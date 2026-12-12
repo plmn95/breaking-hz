@@ -29,32 +29,51 @@ pub fn selected() -> Style {
     Style::new().fg(BG).bg(DECK[0]).bold()
 }
 
+pub fn key(text: impl Into<String>, color: Color) -> Span<'static> {
+    Span::styled(text.into(), Style::new().fg(BG).bg(color).bold())
+}
+
 pub fn deck_strip(
     index: usize,
-    status: &str,
+    status: Span<'static>,
     remaining: usize,
     bpm: &str,
     track: &str,
     check_beat: bool,
+    width: u16,
 ) -> Line<'static> {
     let color = DECK[index];
-    let mut strip = Line::from(vec![
-        Span::styled(["A", "B"][index], Style::new().bg(color).fg(BG)),
-        Span::styled(
-            format!(" {status} "),
-            if status.starts_with("Queued") {
-                AMBER
-            } else {
-                color
-            },
-        ),
-        Span::styled(format!("{remaining}s {bpm} BPM"), ICE),
-    ])
-    .style(rail(color));
+    let mut strip =
+        Line::from(vec![key(["A", "B"][index], color), Span::raw(" "), status]).style(rail(color));
+    let timing = format!(" {remaining}s {bpm} BPM");
+    let compact =
+        strip.width() + timing.len() + if check_beat { 15 } else { 0 } + 10 > usize::from(width);
+    strip.push_span(Span::styled(
+        if compact {
+            format!(" {remaining}s {bpm}b")
+        } else {
+            timing
+        },
+        ICE,
+    ));
     if check_beat {
-        strip.push_span(Span::styled(" · Check beat 1", AMBER));
+        strip.push_span(Span::styled(
+            if compact {
+                " !beat 1"
+            } else {
+                " · Check beat 1"
+            },
+            AMBER,
+        ));
     }
-    strip.push_span(Span::styled(format!(" · {track}"), ICE));
+    strip.push_span(Span::styled(
+        if compact {
+            format!(" {track}")
+        } else {
+            format!(" · {track}")
+        },
+        ICE,
+    ));
     strip
 }
 
@@ -66,18 +85,22 @@ pub(crate) fn mixer_line(
     width: u16,
 ) -> Line<'static> {
     let wide = width >= 64;
-    let n = if wide { 16 } else { 5 };
+    let n = if wide {
+        (usize::from(width) - 48).min(32)
+    } else {
+        5
+    };
     let filled = (usize::from(channel.level.min(100)) * n).div_ceil(100);
     Line::from(vec![
         Span::raw(if wide { " Volume " } else { "Vol " }),
-        Span::styled(volume_keys.to_owned(), color),
+        key(volume_keys, color),
         Span::raw(format!(" {:>3} ", channel.fader)),
         Span::raw(if wide { "  │  Low EQ " } else { "Low " }),
-        Span::styled(eq_keys.to_owned(), color),
+        key(eq_keys, color),
         Span::raw(format!(" {:>3} ", channel.bass_eq)),
         Span::raw(if wide { "  │  Peak " } else { "" }),
         Span::styled("▮".repeat(filled), color),
-        Span::styled("▮".repeat(n - filled), DIM),
+        Span::styled("·".repeat(n - filled), DIM),
     ])
     .style(rail(ICE))
 }
@@ -89,6 +112,10 @@ pub fn header_rows(w: u16, h: u16) -> u16 {
         (72.., 24..) => 4,
         _ => 0,
     }
+}
+
+pub fn has_cassette(area: Rect) -> bool {
+    header_rows(area.width, area.height) == 12
 }
 
 pub fn body(area: Rect) -> Rect {
@@ -111,15 +138,16 @@ pub fn paint(frame: &mut Frame, channels: [ChannelStatus; 2], reels: [Reel; 2]) 
     if header == 0 {
         return;
     }
-    let cassette = header == 12;
+    let cassette = has_cassette(area);
     let height = if cassette { 7 } else { header };
     crest(frame, Rect::new(0, 0, area.width, height), channels);
     if !cassette {
         return;
     }
+    // Even the shortest demo roll (125 ms) must cross a spindle step.
     let [a, b] = reels
         .each_ref()
-        .map(|r| ["─", "╱", "│", "╲"][((r.seconds * 8.) as usize) % 4]);
+        .map(|r| ["─", "╱", "│", "╲"][((r.seconds * 12.) as usize) % 4]);
     let x = (area.width - 26) / 2;
     let tape = vec![
         Line::from("╔════════════════════════╗"),
@@ -151,7 +179,7 @@ pub fn paint(frame: &mut Frame, channels: [ChannelStatus; 2], reels: [Reel; 2]) 
             Line::from(vec![
                 Span::raw(" PEAK  "),
                 Span::styled("▮".repeat(peak), DECK[i]),
-                Span::styled("▮".repeat(20 - peak), DIM),
+                Span::styled("·".repeat(20 - peak), DIM),
             ]),
         ];
         rows(frame, Rect::new(left, height + 1, width, 3), lines);
@@ -337,5 +365,26 @@ fn crest(f: &mut Frame, r: ratatui::layout::Rect, signals: [ChannelStatus; 2]) {
                 pix[(y * 2 + 1) * w + x],
             );
         }
+    }
+}
+
+#[test]
+fn peaks_survive_without_color() {
+    for w in [36, 80, 210] {
+        let row = |level| {
+            mixer_line(
+                ChannelStatus {
+                    level,
+                    ..Default::default()
+                },
+                "Q/W",
+                "E/R",
+                DECK[0],
+                w,
+            )
+            .to_string()
+        };
+        assert_ne!(row(0), row(100));
+        assert_eq!(row(0).chars().count(), row(100).chars().count());
     }
 }

@@ -213,16 +213,17 @@ impl Scene {
             if layout.is_some() {
                 lines.push(chrome::deck_strip(
                     i,
-                    transport,
+                    Span::raw(transport),
                     remaining,
                     &bpm,
                     &track.name,
                     false,
+                    area.width,
                 ));
             } else {
                 lines.push(Line::styled(
                     format!(
-                        "{name} V{volume:3} L{eq:3} ▸{:3} {remaining}s {bpm}b {}",
+                        "{name} V{volume} L{eq} ▸{} {remaining}s {bpm}b {}",
                         channels[i].level, track.name
                     ),
                     chrome::rail(color),
@@ -234,23 +235,8 @@ impl Scene {
             let mut view = library.mix_view(i, track, pos, rate, grid.as_ref());
             if let Some(l) = layout {
                 view.palette = [Palette::DeckA, Palette::DeckB][i];
-                if pixels {
-                    lines.resize(lines.len() + usize::from(l.rows), Line::default());
-                } else if !library.detail_classic
-                    && let Some(spectrum) = &track.spectrum
-                {
-                    lines.extend(spectrum.text(&view, area.width.into(), l.rows.into()));
-                } else {
-                    lines.extend(track.wave.detail(
-                        area.width,
-                        view.frames_per_second,
-                        track.length,
-                        pos.source_frame(),
-                        grid.as_ref(),
-                        color,
-                    ));
-                    lines.resize(lines.len() + usize::from(l.rows - 2), Line::default());
-                }
+                let mode = Detail::mode(pixels, !library.detail_classic);
+                track.append_detail(&mut lines, &view, area.width, l.rows, color, mode);
             } else if area.height >= 21
                 && let Some(spectrum) = &track.spectrum
             {
@@ -391,13 +377,14 @@ impl Scene {
             Span::styled(if percent == 50 { "=" } else { ["A", "B"][i] }, DECK[i])
         };
         if layout.is_some() {
-            let n = usize::from((area.width - 32) / 3).min(30);
+            let n = usize::from((area.width - 45) / 3).min(48);
             let mut bars = vec![Span::styled(" A ", DECK[0])];
             for (i, key) in [" LOW ", " F MID ", " D HIGH "].into_iter().enumerate() {
                 let share = ((data >> (8 * i)) & 255).min(100) as usize;
                 let pink = (n * share + 50) / 100;
                 bars.push(Span::raw(key));
                 bars.push(lead(8 * i));
+                bars.push(Span::raw(format!("{:3}% ", share.max(100 - share))));
                 bars.push(Span::styled("━".repeat(n - pink), DECK[0]));
                 bars.push(Span::styled("━".repeat(pink), DECK[1]));
             }
@@ -629,7 +616,7 @@ fn segments(spans: &mut Vec<Span<'static>>, value: u8, n: u16, color: Color) {
         (usize::from(value) * usize::from(n)).div_ceil(255)
     };
     spans.push(Span::styled("▮".repeat(count), color));
-    spans.push(Span::styled("▮".repeat(usize::from(n) - count), DIM));
+    spans.push(Span::styled("·".repeat(usize::from(n) - count), DIM));
 }
 
 #[derive(Clone, Copy)]
