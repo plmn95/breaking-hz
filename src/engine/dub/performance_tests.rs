@@ -279,3 +279,151 @@ fn outgoing_rest_uses_an_earlier_slice_or_returns_to_smooth() {
         assert_eq!(e.dub.as_ref().unwrap().impact.is_some(), sounding);
     }
 }
+
+fn gap_pair(dest: usize, theft: bool) -> Engine {
+    let landing = if dest == 1 { 8 } else { 20 };
+    let mut e = pair(|i, n, beat| {
+        let low = 0.32 * (n as f32 * 0.058).sin();
+        let top = 0.22 * (n as f32 * 2.1).sin();
+        if i != dest {
+            let accent = ((landing - 2) * beat..(landing - 2) * beat + beat / 4).contains(&n);
+            return top * if accent { 1.8 } else { 0.25 };
+        }
+        if (landing * beat + 3 * beat / 2..(landing + 2) * beat).contains(&n) {
+            if theft { low } else { 0. }
+        } else {
+            low + top
+        }
+    });
+    if dest == 0 {
+        e.command(Command::Blend);
+        e.command(Command::Blend);
+        peak(&mut e, 12 * BEAT + 1);
+    }
+    e.command(Command::Blend);
+    e.command(Command::Blend);
+    e
+}
+
+#[test]
+fn gap_answers_use_matched_accent_and_different_rendered_rhythms() {
+    for dest in 0..2 {
+        for theft in [false, true] {
+            let mut wet = gap_pair(dest, theft);
+            let mut dry = gap_pair(dest, theft);
+            dry.dub.as_mut().unwrap().discard_auto();
+            let d = wet.dub.as_ref().unwrap();
+            let p = d.plan.as_ref().unwrap();
+            assert_eq!(
+                p.figure,
+                if theft {
+                    Figure::Theft(3)
+                } else {
+                    Figure::Exchange(3)
+                }
+            );
+            let wait = p.at - d.frame;
+            let render = |e: &mut Engine| {
+                peak(e, wait);
+                let mut samples = Vec::new();
+                e.render_stereo(BEAT, |s| samples.push(s[0]));
+                samples
+            };
+            let (a, b) = (render(&mut wet), render(&mut dry));
+            let delta = |i: usize| {
+                (i * BEAT / 8..(i + 1) * BEAT / 8)
+                    .map(|j| (a[j] - b[j]).abs())
+                    .fold(0., f32::max)
+            };
+            assert!(delta(0) > 0.025);
+            assert_eq!(delta(1) > delta(3), !theft);
+            assert_eq!(delta(6) > 0.02, !theft);
+        }
+    }
+}
+
+#[test]
+fn automatic_catch_keeps_offset_across_wrap_and_late_recall() {
+    for tap in [19 * BEAT / 2, 12 * BEAT - 1, 12 * BEAT, 12 * BEAT + 1] {
+        let mut e = gap_pair(1, true);
+        peak(&mut e, 8 * BEAT);
+        let mut first = Vec::new();
+        for n in 8 * BEAT..17 * BEAT {
+            if n == tap {
+                e.command(Command::Keep);
+            }
+            e.render_stereo(1, |_| {});
+            let reply = e.dub.as_ref().unwrap().reply;
+            let start = if tap > 12 * BEAT { 13 } else { 12 };
+            if n < 12 * BEAT {
+                first.push(reply);
+            } else if n >= start * BEAT && n < (start + 4) * BEAT {
+                assert_eq!(reply, first[n - start * BEAT]);
+            }
+        }
+        assert!(first.iter().any(|s| s[0].abs() > 0.05));
+        e.command(Command::Keep);
+        assert_eq!(e.dub_info() >> 16 & 7, 3);
+        e.command(Command::Throw(Gesture::Scatter));
+        peak(&mut e, BEAT + 1);
+        let d = e.dub.as_ref().unwrap();
+        assert!(d.figure.is_none() && d.launch.is_some() && d.kind == Gesture::Scatter);
+    }
+}
+
+#[test]
+fn automatic_answer_forgets_cancelled_muted_and_expired_material() {
+    for action in [
+        Command::Clear,
+        Command::Blend,
+        Command::Throw(Gesture::Tape),
+    ] {
+        let mut e = gap_pair(1, false);
+        peak(&mut e, 7 * BEAT);
+        e.command(action);
+        peak(&mut e, 3 * BEAT);
+        let d = e.dub.as_ref().unwrap();
+        assert!(d.plan.is_none() && d.figure.is_none());
+    }
+    let mut e = gap_pair(1, true);
+    e.dub.as_mut().unwrap().trims[0] = 0;
+    peak(&mut e, 10 * BEAT);
+    e.command(Command::Keep);
+    assert_eq!(e.dub_info() >> 16 & 7, 6);
+    let mut e = gap_pair(1, false);
+    peak(&mut e, 20 * BEAT + 1);
+    e.command(Command::Keep);
+    let d = e.dub.as_ref().unwrap();
+    assert!(d.empty && d.figure.is_none() && d.ghost.len > 0);
+}
+
+#[test]
+fn second_finish_retires_only_uncaught_auto_and_respects_manual_recall() {
+    for caught in [false, true] {
+        let mut e = gap_pair(1, false);
+        peak(&mut e, 10 * BEAT);
+        if caught {
+            e.command(Command::Keep);
+        }
+        peak(&mut e, 2 * BEAT + 1);
+        e.command(Command::Blend);
+        e.command(Command::Blend);
+        let d = e.dub.as_ref().unwrap();
+        assert_eq!(d.figure.is_some(), caught);
+        assert!(d.blend.finish && !d.auto_finish);
+    }
+    let mut e = gap_pair(1, true);
+    e.command(Command::Blend);
+    e.command(Command::Throw(Gesture::Bloom));
+    e.command(Command::Keep);
+    peak(&mut e, BEAT + 1);
+    e.command(Command::Keep);
+    e.command(Command::Blend);
+    e.command(Command::Blend);
+    let d = e.dub.as_ref().unwrap();
+    assert!(d.blend.finish && d.plan.is_none() && d.len > 0);
+    e.command(Command::Keep);
+    peak(&mut e, 10 * BEAT);
+    let d = e.dub.as_ref().unwrap();
+    assert!(d.held && d.kind == Gesture::Bloom && d.figure.is_none());
+}

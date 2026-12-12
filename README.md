@@ -150,7 +150,7 @@ least one beat after its cue. Both fade to a stop when either track ends.
 | 5 | Scatter the beat into syncopated quarter-beat slices |
 | 6 | Bloom into a sustained, modulated reverb wash |
 | 7 | Recall a Ghost of the outgoing deck from the last completed handoff |
-| 2 | Lock the pending or playing reply in phase, or release into a tail |
+| 2 | Keep a manual reply or catch an automatic answer. Press again to release |
 | M | Bypass or restore Smart Master |
 | Esc | Fade out effects, forget captures and hold the current band balance |
 | 3 | Start a blend next bar, then press again to finish over two bars |
@@ -167,16 +167,35 @@ Compact mode shows B’s percentages. Watch the named destination before pressin
 **3** again. Steering locks during the finish. After the handoff, **3** opens the return blend. Manual
 trims persist through handoffs. Leaving restores the mixer settings.
 
-On the second **3**, watch for **Smooth** or **Drop** and the destination.
-Both finishes take two bars. The loader measures bass and full-band power
-in roughly 5 ms blocks. At Finish, the player checks the incoming record at
-the matched midpoint downbeat. A sharp onset followed by two stronger beats
-can trigger Drop. You’ll hear two short, tapered sixteenth-note repeats of
-the outgoing deck just before the bass lands. The loudest of four recent
-slices supplies both repeats. If all four are quiet, Finish switches to Smooth. Weak evidence, an isolated
-hit, insufficient audio or an active reply keeps the smooth bass crossfade.
-Manual gestures take priority. **Esc** cancels the finish. This depends on
-accurate grids and can miss gradual or offbeat drops.
+On the second **3**, watch for the finish name and destination. Every
+finish takes two bars. The loader measures full-band, bass and treble power
+in roughly 5 ms blocks after drift correction. At Finish, the player checks
+both tracks at their matched speed, using the next bar for the outgoing
+accent and the following bar for the landing.
+
+- **Drop** takes priority for a sharp onset followed by two stronger beats.
+  Two tapered sixteenth-note repeats lead into the bass change. The loudest
+  of four recent slices supplies both repeats.
+- **Dub Exchange** sends an outgoing accent into a broad dip in the
+  incoming track. Listen for a warm, syncopated echo that ducks under
+  the music and trails away.
+- **Rhythm Theft** plays two short, high-passed taps in a gap between
+  active highs. Both gestures sample the outgoing deck after band mixing
+  and trims. Filters cannot isolate individual instruments.
+- **Smooth** crossfades the bass when evidence is weak, the sampler is
+  busy or there is too little audio. A quiet capture can also leave you
+  with Smooth.
+
+The player picks one half-beat gap using power dips of about 6 dB.
+Grid errors, gradual changes and offbeat accents can fool it. Analysis
+stays in memory and covers only loaded WAVs.
+
+When the amber answer appears, press **2 Catch** to repeat its figure at
+the same position every four beats over the new deck. Press **2 Release**
+to let the tail decay. For two bars after the answer ends, **2** restarts
+its pattern on the next beat with the same offset. A new manual throw
+takes over. Pending, playing, kept or recallable manual samples take
+priority. **Esc** fades effects and holds the current band balance.
 
 The bottom segments show A in cyan and B in pink after band blending,
 volume and low EQ. L/M/H stand for low, mid and high. The center shows
@@ -375,7 +394,8 @@ keyboard focus, cue retention and stale saves.
 Generated stereo WAVs exercise Playground key dispatch, distinct effects,
 muted-deck isolation, late Keep, both handoff directions, dry output after
 Clear, cue alignment, track end and the 36 × 12 scene. Generated signals
-also check off-bar wraps, Smooth and Drop timing, manual overrides,
+also check off-bar wraps, Smooth and Drop timing, Dub Exchange and Rhythm Theft
+against dry renders, Catch and Release, manual overrides,
 Smart Master bypass, band meters and resizing through 72 × 24.
 The Linux and macOS pull-request jobs build the app and run the suite without
 an audio device.

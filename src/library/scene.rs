@@ -1,4 +1,5 @@
 use super::*;
+use crate::analysis::Figure;
 use crate::engine::{Gesture, dub::slice};
 use Color::Rgb;
 
@@ -23,7 +24,13 @@ pub(super) const HELP: &[&str] = &[
     "4 swaps bass on the next bar.",
     "3 Finish over two bars.",
     "Drop repeats before a bass lift.",
-    "Manual FX favor Smooth.",
+    "Dub Exchange echoes into space.",
+    "Rhythm Theft taps a treble gap.",
+    "2 Catch repeats the amber figure.",
+    "2 releases it. Catch up to two",
+    "bars late on the next beat.",
+    "Grid errors can miss the gap.",
+    "Manual replies favor Smooth.",
     "M toggles Smart Master leveling.",
     "Center dB shows overlap reduction.",
     "L/M/H show audible band levels.",
@@ -99,6 +106,13 @@ impl Scene {
             self.revision = revision;
         }
     }
+    fn figure(&self) -> Option<Figure> {
+        Figure::decode(self.data >> 56 & 31)
+    }
+    fn pattern(&self, kind: Gesture, t: f64) -> (f64, f32) {
+        self.figure()
+            .map_or_else(|| slice(kind, self.shape() - 1, t), |f| f.slice(t))
+    }
     fn scope(&self, width: u16, kind: Gesture) -> Line<'static> {
         let shape = (self.data >> 48 & 15) as usize;
         let phase = self.data >> 32 & 65535;
@@ -112,7 +126,7 @@ impl Scene {
             if shape > 0 {
                 for n in 0..16 {
                     let t = 4. * (f64::from(x) + n as f64 / 16.) / f64::from(width);
-                    let (p, gain) = slice(kind, shape - 1, t);
+                    let (p, gain) = self.pattern(kind, t);
                     level = level.max(self.peaks[((p * 512.) as usize).min(511)] as f32 * gain);
                 }
             }
@@ -234,6 +248,10 @@ impl Scene {
         let action = if data >> 25 & 1 != 0 {
             if data >> 30 & 1 != 0 {
                 "Drop"
+            } else if data >> 62 & 1 != 0
+                && let Some(f) = self.figure()
+            {
+                f.name()
             } else {
                 "Smooth"
             }
@@ -291,6 +309,8 @@ impl Scene {
         };
         let hint = if matches!(stage, 4 | 5) {
             "2 Release"
+        } else if self.figure().is_some() {
+            "2 Catch"
         } else {
             "2 Keep"
         };
@@ -298,6 +318,14 @@ impl Scene {
             "Track ended · T returns to mixer".into()
         } else if data >> 54 & 1 != 0 {
             "Ghost unavailable · finish blend".into()
+        } else if let Some(f) = self.figure() {
+            if stage == 7 {
+                "Clearing".into()
+            } else if data >> 61 & 1 != 0 {
+                format!("{} · Armed", f.name())
+            } else {
+                format!("{} · {status} {hint}", f.name())
+            }
         } else {
             format!("{gesture} {} · {status}  {hint}", 1 + (state >> 22 & 3))
         };
@@ -512,7 +540,7 @@ impl Scene {
             self.revision,
             self.shape() | (index << 4),
             |x| {
-                let (p, gain) = slice(kind, self.shape() - 1, x * 4.);
+                let (p, gain) = self.pattern(kind, x * 4.);
                 f32::from(self.peaks[((p * 512.) as usize).min(511)]) * gain / 160.
             },
         )

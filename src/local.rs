@@ -942,11 +942,20 @@ impl Transport {
     pub(crate) fn levels(&self) -> [f32; 2] {
         self.tracks.each_ref().map(|t| t.profile.level)
     }
-    pub(crate) fn incoming_drop(&self, target_b: bool, ahead: usize, rate: u32) -> bool {
-        let t = &self.tracks[usize::from(target_b)];
-        let native = t.denominator() as f64;
-        let frame = (t.cursor as f64 + ahead as f64 * t.step() as f64) / native;
-        t.profile.drop_at(frame, rate as f64 * 60000. / native)
+    pub(crate) fn transition_windows(
+        &self,
+        ahead: usize,
+        beat: f64,
+    ) -> [crate::analysis::Window<'_>; 2] {
+        self.tracks.each_ref().map(|t| {
+            let native = t.denominator() as f64;
+            let speed = t.step() as f64 / native;
+            crate::analysis::Window {
+                profile: &t.profile,
+                landing: t.cursor as f64 / native + ahead as f64 * speed,
+                beat: beat * speed,
+            }
+        })
     }
     pub(crate) fn start_pair(&mut self, rate: u32) -> Result<(u32, usize), TransportNotice> {
         use TransportNotice::*;

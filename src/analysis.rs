@@ -17,20 +17,103 @@ impl Analyzed {
 pub(crate) struct Profile {
     pub level: f32,
     stride: usize,
-    energy: Vec<[f64; 2]>,
+    energy: Vec<[f64; 3]>,
+}
+
+pub(crate) struct Window<'a> {
+    pub profile: &'a Profile,
+    pub landing: f64,
+    pub beat: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Figure {
+    Exchange(u8),
+    Theft(u8),
+}
+
+impl Window<'_> {
+    // All offsets are in matched beats. Reject clipped windows.
+    fn power(&self, start: f64, end: f64) -> Option<[f64; 3]> {
+        let p = self.profile;
+        let index = |t: f64| ((self.landing + t * self.beat) / p.stride as f64).round() as usize;
+        if p.stride == 0 || self.landing + start * self.beat < 0. {
+            return None;
+        }
+        let (a, b) = (index(start), index(end));
+        if b <= a || b >= p.energy.len() {
+            return None;
+        }
+        Some(std::array::from_fn(|i| {
+            (p.energy[b][i] - p.energy[a][i]) / (2 * p.stride * (b - a)) as f64
+        }))
+    }
+
+    pub fn gap(&self) -> Option<Figure> {
+        let baseline = self.power(-4., 0.)?[0];
+        if baseline < 0.0004 || self.power(0., 4.)?[0] < 0.0001 {
+            return None;
+        }
+        // Answer only the strongest contrast. A full-band rest takes
+        // precedence over a treble dip, including at the bar entrance.
+        let mut best = None;
+        let mut score = 0.;
+        for slot in 0..8 {
+            let t = f64::from(slot) * 0.5;
+            let [full, _, high] = self.power(t, t + 0.5)?;
+            let neighbors = self.power(t - 0.5, t)?[2].min(self.power(t + 0.5, t + 1.)?[2]);
+            let (candidate, weight) = if full * 4. < baseline {
+                (Figure::Exchange(slot), 2. - full / baseline)
+            } else if full > 0.0002 && neighbors > 0.00008 && high * 4. < neighbors {
+                (Figure::Theft(slot), 1. - high / neighbors)
+            } else {
+                continue;
+            };
+            if weight > score {
+                score = weight;
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    // Favor attacks over sustained notes in the outgoing bar.
+    pub fn accent(&self, figure: Figure) -> Option<f64> {
+        let mut best = None;
+        let mut score = 0.;
+        for i in 0..=30 {
+            let t = -4. + f64::from(i) / 8.;
+            let strength = |[full, low, high]: [f64; 3]| match figure {
+                Figure::Exchange(_) => (full - low).max(0.) + high,
+                Figure::Theft(_) => high,
+            };
+            let now = strength(self.power(t, t + 0.125)?);
+            let before = strength(self.power(t - 0.125, t)?);
+            let weight = now + 2. * (now - before).max(0.);
+            if now > 0.00008 && weight > score {
+                score = weight;
+                best = Some(t);
+            }
+        }
+        best
+    }
 }
 
 impl Profile {
     fn new(samples: &[Stereo], rate: u32) -> Self {
         let stride = (rate as usize / 200).max(1);
         let mut energy = Vec::with_capacity(samples.len() / stride + 1);
-        let mut sum = [0.; 2];
+        let mut sum = [0.; 3];
+        let mut body = [0.; 2];
+        let cutoff = 1. - (-std::f32::consts::TAU * 2200. / rate as f32).exp();
         energy.push(sum);
         let mut low = [0.; 2];
         let alpha = 1. - (-std::f32::consts::TAU * 150. / rate as f32).exp();
         for block in samples.chunks_exact(stride) {
             for frame in block {
-                for (y, &x) in low.iter_mut().zip(frame) {
+                for ((y, z), &x) in low.iter_mut().zip(&mut body).zip(frame) {
+                    *z += cutoff * (x - *z);
+                    sum[2] += f64::from((x - *z).powi(2));
                     *y += alpha * (x - *y);
                     sum[0] += f64::from(x * x);
                     sum[1] += f64::from(*y * *y);
