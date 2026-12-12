@@ -13,13 +13,22 @@ pub(super) struct Master {
 }
 
 impl Master {
-    pub fn new(rate: f32, levels: [f32; 2]) -> Self {
+    fn balance(levels: [f32; 2]) -> [f32; 2] {
         let mut balance = [1.; 2];
         let hot = usize::from(levels[1] > levels[0]);
         if levels[1 - hot] > 0. {
             // Half the measured dB difference, capped at 4 dB.
             balance[hot] = (levels[1 - hot] / levels[hot]).sqrt().max(0.631);
         }
+        balance
+    }
+
+    pub(super) fn rebalance(&mut self, levels: [f32; 2]) {
+        self.balance = Self::balance(levels);
+    }
+
+    pub fn new(rate: f32, levels: [f32; 2]) -> Self {
+        let balance = Self::balance(levels);
         Self {
             enabled: true,
             balance,
@@ -31,6 +40,15 @@ impl Master {
             attack: 1. - (-1. / (rate * 0.06)).exp(),
             release: 1. - (-1. / (rate * 0.45)).exp(),
         }
+    }
+
+    pub(super) fn reset_levels(&mut self) {
+        self.reference = 0.;
+        self.mixed = 0.;
+        self.gain = 1.;
+        self.balance = [1.; 2];
+        self.gains = self.balance;
+        self.meters.fill(0.);
     }
 
     pub fn toggle(&mut self, silent: bool) {
@@ -58,6 +76,27 @@ impl Master {
         self.reference = 0.;
         self.mixed = 0.;
         super::slide(&mut self.gain, 1., step * 0.25);
+    }
+
+    // Stop measuring the blend, but release any existing reduction at
+    // the same rate as the wet path before returning to exact dry samples.
+    pub fn dry(&mut self, mix: Stereo) -> Stereo {
+        self.reference = 0.;
+        self.mixed = 0.;
+        if self.gain < 1. {
+            let speed = if self.enabled {
+                self.release
+            } else {
+                self.attack
+            };
+            lp(&mut self.gain, 1., speed);
+            if 1. - self.gain < 0.0005 {
+                self.gain = 1.;
+            }
+        }
+        let output = mix.map(|x| x * self.gain);
+        self.meters[6] = self.meters[6].max(output[0].abs()).max(output[1].abs());
+        output
     }
 
     pub fn process(&mut self, mut mix: Stereo, dry_power: f32) -> Stereo {

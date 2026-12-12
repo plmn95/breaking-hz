@@ -429,10 +429,22 @@ impl Library {
                 3 => self.notice = "Lower A/B faders before cue".into(),
                 _ => {}
             }
-            if let Some(message) = TransportNotice::message(audio.transport_notice.swap(0, Relaxed))
-            {
+            let notice = audio.transport_notice.swap(0, Relaxed);
+            if let Some(message) = TransportNotice::message(notice) {
                 self.folder_notice.clear();
-                self.notice = message.into();
+                // Play and pause are already shown in the transport. Leave
+                // the performance row available for the next action.
+                if matches!(self.focus, Focus::Playback)
+                    && [
+                        TransportNotice::Resumed as u64,
+                        TransportNotice::Paused as u64,
+                    ]
+                    .contains(&notice)
+                {
+                    self.notice.clear();
+                } else {
+                    self.notice = message.into();
+                }
             }
             audio.snapshot.load(Acquire);
             let positions = audio
@@ -443,8 +455,7 @@ impl Library {
             self.launch_wait = audio.launch_wait.load(Relaxed);
             let channels = ChannelStatus::decode_pair(audio.channels.load(Relaxed));
             let size = terminal.size()?;
-            let layout = (size, self.scene.state != 0);
-            if previous_layout.replace(layout) != Some(layout) {
+            if previous_layout.replace(size) != Some(size) {
                 live.clear()?;
                 tape.clear()?;
                 pixels.clear()?;
@@ -466,12 +477,8 @@ impl Library {
                 .draw(|frame| self.draw_at(frame, rate, positions, channels, audible_cursors))?
                 .area;
             if self.show_live_pixels(area.width, area.height) && Instant::now() >= next_live {
-                let layout = if self.scene.state != 0 {
-                    scene::stage(area.width, area.height)
-                } else {
-                    None
-                };
-                let rows = layout.map_or_else(|| Self::mix_lane(area, 0).height, |l| l.rows);
+                let layout = scene::stage(area.width, area.height).expect("pixel layout checked");
+                let rows = layout.rows;
                 let grids: [Option<BeatGrid>; 2] = self.tracks.each_ref().map(|track| {
                     let prep = track.as_ref()?.prep?;
                     Some(BeatGrid::new(
@@ -487,22 +494,17 @@ impl Library {
                     let mut view =
                         self.mix_view(index, track, position, rate, grids[index].as_ref());
                     view.cursor = audible_cursors[index];
-                    if layout.is_some() {
-                        view.palette = [Palette::DeckA, Palette::DeckB][index];
-                    }
+
                     Some(LiveLane {
                         wave: track.spectrum.as_ref()?,
                         view,
                         track_revision: self.revisions[index],
                         advancing: position.playing,
-                        y: layout.map_or_else(
-                            || Self::mix_lane(area, index as u16).y,
-                            |l| l.deck_y(index as u16),
-                        ),
+                        y: layout.deck_y(index as u16),
                     })
                 });
                 live.show(lanes, area.width, rows)?;
-                self.scene.show_tape(&mut tape, layout)?;
+                self.scene.show_tape(&mut tape, Some(layout))?;
                 next_live = advance_frame(next_live, Duration::from_nanos(16_666_667));
             }
             if self.show_pixels(area.width, area.height)
@@ -576,23 +578,10 @@ impl Library {
         }
     }
 
-    fn mix_lane(area: Rect, index: u16) -> Rect {
-        let body = chrome::body(area);
-        let rows = ((body.height - 11) / 2).clamp(3, 14);
-        Rect::new(0, body.y + 4 + index * (3 + rows), body.width, rows)
-    }
-
     fn show_live_pixels(&self, width: u16, height: u16) -> bool {
-        width >= 36
-            && height >= 18
+        scene::stage(width, height).is_some()
             && self.graphics
-            && (!self.scene.active()
-                || (self.scene.state != 0
-                    && scene::stage(width, height).is_some()
-                    && self
-                        .tracks
-                        .iter()
-                        .all(|t| t.as_ref().is_some_and(|t| t.spectrum.is_some()))))
+            && self.tracks.iter().flatten().all(|t| t.spectrum.is_some())
             && self.live_pixels
             && !self.choosing()
             && !self.detail_classic
@@ -784,36 +773,19 @@ impl Library {
             }
             return false;
         }
-        if matches!(self.focus, Focus::Playback) {
-            if self.scene.waiting {
+        if matches!(self.focus, Focus::Playback)
+            && let Some(command) = scene::command(key.code)
+        {
+            if self.loading.is_some() && matches!(command, Command::Blend | Command::Transition(_))
+            {
+                self.notice = "Wait for loading to finish".into();
                 return false;
             }
-            if matches!(key.code, KeyCode::Char('t' | 'T')) {
-                self.notice = if self.loading.is_some() {
-                    "Wait for loading to finish"
-                } else if commands.push(Command::Playground).is_err() {
-                    "Audio busy. Try T again."
-                } else {
-                    self.scene.waiting = true;
-                    ""
-                }
-                .into();
-                return false;
+            self.notice.clear();
+            if commands.push(command).is_err() {
+                self.notice = "Tap dropped. Try again.".into();
             }
-            if self.scene.active() {
-                if key.code == KeyCode::Char('?') {
-                    self.help_scroll = Some(0);
-                } else if let Some(command) = scene::command(key.code) {
-                    if commands.push(command).is_err() {
-                        self.notice = "Tap dropped. Try again.".into();
-                    }
-                } else if let KeyCode::Char(c) = key.code
-                    && "QWERUIOP".contains(c.to_ascii_uppercase())
-                {
-                    self.mixer_key(c, commands);
-                }
-                return false;
-            }
+            return false;
         }
         if matches!(self.focus, Focus::Playback | Focus::Results) {
             match key.code {
@@ -951,6 +923,7 @@ impl Library {
             return false;
         }
         self.folder_notice.clear();
+        self.notice.clear();
         let command = match action {
             Action::Volume(step) => Command::Fader(deck, step),
             Action::LowEq(step) => Command::BassEq(deck, step),
@@ -960,7 +933,9 @@ impl Library {
             Action::Arm => Command::QueueDeck(deck, self.timing),
             Action::Nudge(earlier) => Command::Nudge(deck, earlier),
             Action::Grid => {
-                if self.loading.as_ref().is_some_and(|load| load.deck == deck) {
+                if self.scene.looping() {
+                    self.notice = "Repeat locked · T release or Esc".into();
+                } else if self.loading.as_ref().is_some_and(|load| load.deck == deck) {
                     self.notice = format!("{} is loading. Try again shortly", deck_name(deck));
                 } else if self.tracks[deck as usize].is_some() {
                     self.focus = Focus::Prep(PrepView {
@@ -1288,6 +1263,10 @@ impl Library {
     }
 
     fn begin_load(&mut self, deck: Deck, rate: u32) {
+        if self.scene.looping() {
+            self.notice = "Tab · release loop with T first".into();
+            return;
+        }
         if self.loading.is_some() {
             self.notice = "A load is already in progress.".into();
             return;
@@ -1363,7 +1342,9 @@ impl Library {
                 Ok(result) => {
                     drop(result.buffer);
                     if result.accepted {
-                        self.notice = if view.read_notice.is_empty() {
+                        self.notice = if view.read_notice.is_empty()
+                            && !matches!(self.focus, Focus::Playback)
+                        {
                             format!("{} loaded {}", deck_name(load.deck), load.name)
                         } else {
                             view.read_notice.clone()
@@ -1549,7 +1530,7 @@ impl Library {
                 "Enter opens [DIR]. Backspace up.",
                 "1 loads Deck A. 2 loads Deck B.",
                 "/ searches. Enter shows matches.",
-                "T Playground needs both beat grids.",
+                "A/J play. Try 1 Tape, 2 Keep.",
             ]
             .map(Line::from),
         );
@@ -1562,16 +1543,17 @@ impl Library {
                 chrome::key(b.to_string(), DECK[1]),
             ])
         }));
+        lines.extend(scene::HELP.iter().copied().map(Line::from));
         let a_arm = BINDINGS[6].2[0];
         let b_arm = BINDINGS[6].2[1];
         let a_grid = BINDINGS[7].2[0];
         let b_grid = BINDINGS[7].2[1];
         lines.extend([
             Line::default(),
-            heading("T Playground"),
-            "Stop both decks and cancel queues.".into(),
-            "Each track needs a grid and a beat".into(),
-            "left after its launch cue.".into(),
+            heading("Live mixer"),
+            "One playing grid enables effects.".into(),
+            "Tab loads the next track. Press 3".into(),
+            "to launch it on the next bar.".into(),
             Line::default(),
             "A/J play or pause each deck.".into(),
             "Z matches A to B. M matches B to A.".into(),
@@ -1624,9 +1606,7 @@ impl Library {
             "for the fade. D/L cancels a queue.".into(),
             "Retry from the same WAV result.".into(),
         ]);
-        if self.scene.active() {
-            lines = scene::HELP.iter().copied().map(Line::from).collect();
-        }
+
         if body.width < 36 {
             frame.render_widget(Paragraph::new("Resize for help. Esc Back"), body);
             return;
@@ -1635,24 +1615,6 @@ impl Library {
         let scroll = self.help_scroll.as_mut().expect("help is open");
         *scroll = (*scroll).min(max);
         chrome::rows(frame, body, lines.into_iter().skip(usize::from(*scroll)));
-    }
-
-    fn playground_hint(&self, positions: [TrackPosition; 2]) -> &'static str {
-        if self.loading.is_some() {
-            "Wait for loading to finish"
-        } else if self.tracks[0].is_none() {
-            "Tab Tracks · 1 Load A"
-        } else if self.tracks[1].is_none() {
-            "Tab Tracks · 2 Load B"
-        } else if positions.iter().any(|p| p.armed) {
-            "Cancel queued starts with D or L"
-        } else if positions.iter().any(|p| p.playing) {
-            "Pause both decks before T"
-        } else if self.tracks.iter().flatten().any(|t| t.prep.is_none()) {
-            "Set both grids in Prep (F or ;)"
-        } else {
-            "Open paused · Space starts both"
-        }
     }
 
     fn remaining(&self, i: usize, pos: TrackPosition, rate: u32) -> usize {
@@ -1733,23 +1695,17 @@ impl Library {
             self.draw_prep(frame, view, rate, positions[view.deck as usize]);
             return;
         }
-        if self.scene.state != 0 {
-            self.scene.draw(frame, rate, self, positions, channels);
+        if matches!(self.focus, Focus::Playback) {
+            self.scene
+                .draw(frame, rate, self, positions, channels, audible_cursors);
             return;
         }
-        let browse = matches!(self.focus, Focus::Results | Focus::Search);
         let show_overview = area.height >= 14;
-        let tall = !browse && !self.detail_classic && area.height >= 18;
-        let wave_rows = if tall {
-            Self::mix_lane(frame.area(), 0).height
-        } else {
-            2
-        };
-        let pixels = self.show_live_pixels(area.width, frame.area().height);
+        let wave_rows = 2;
         let deck_height = 2 + wave_rows + u16::from(show_overview);
         // The cassette already shows empty decks. Give those rows to the library.
         let deck_rows = self.tracks.each_ref().map(|t| {
-            if browse && t.is_none() {
+            if t.is_none() {
                 if chrome::has_cassette(frame.area()) {
                     0
                 } else {
@@ -1770,10 +1726,6 @@ impl Library {
             || self.notice.clone(),
             |load| format!("{} loading {}", deck_name(load.deck), load.name),
         );
-        let timing = match self.timing {
-            LaunchTiming::Bar => "Bar",
-            LaunchTiming::Beat => "Beat",
-        };
         let path = || {
             self.folder.as_ref().map_or_else(String::new, |path| {
                 input_line("", &folders::display(path.as_os_str()), area.width)
@@ -1850,44 +1802,7 @@ impl Library {
                 };
                 [keys, context, Line::styled(path(), DECK[0])]
             }
-            Focus::Playback => {
-                let mode = if pixels {
-                    "Cells"
-                } else if self.detail_classic && self.graphics {
-                    "Pixels"
-                } else if self.detail_classic {
-                    "Cells"
-                } else {
-                    "Classic"
-                };
-                let controls = if area.width >= 72 {
-                    Line::from(vec![
-                        chrome::key("T", AMBER),
-                        Span::raw(" Playground  "),
-                        chrome::key("Tab", ICE),
-                        Span::raw(" Tracks  "),
-                        chrome::key("/", ICE),
-                        Span::raw(" Find  "),
-                        chrome::key("Y", ICE),
-                        Span::raw(format!(" {timing}  ")),
-                        chrome::key("V", ICE),
-                        Span::raw(format!(" {mode}  ")),
-                        chrome::key("N", ICE),
-                        Span::raw(format!(" {}  ", self.palette_name())),
-                        chrome::key("?", ICE),
-                        Span::raw(" Help ^C"),
-                    ])
-                } else if footer.height == 1 && !notice.is_empty() {
-                    Line::from(format!("T Playground 2 grids · Tab Y {timing} ?"))
-                } else {
-                    Line::from(format!("T Playground Tab Y {timing} ? Help"))
-                };
-                [
-                    controls.style(rail(ICE)),
-                    transport_keys(0, positions[0], area.width),
-                    transport_keys(1, positions[1], area.width),
-                ]
-            }
+            Focus::Playback => unreachable!(),
         };
         chrome::rows(frame, header, hints);
 
@@ -1953,7 +1868,7 @@ impl Library {
                     deck_area.width,
                     wave_rows,
                     color,
-                    Detail::mode(pixels, tall),
+                    Detail::Classic,
                 );
                 if show_overview {
                     lines.push(track.wave.overview(
@@ -1990,32 +1905,8 @@ impl Library {
                 area.width,
             ));
             chrome::rows(frame, deck_area, lines);
-            if pixels
-                && self.tracks[index]
-                    .as_ref()
-                    .is_some_and(|track| track.spectrum.is_some())
-            {
-                let lane = Self::mix_lane(frame.area(), index as u16);
-                chrome::image_lane(frame, lane.y, lane.height, Some((lane.width / 4, ICE)));
-            }
         }
-
-        if !browse {
-            if footer.height > 0 {
-                let mut lines = Vec::new();
-                if !notice.is_empty() {
-                    lines.push(Line::styled(notice, rail(AMBER)));
-                }
-                let hint = self.playground_hint(positions);
-                let label = if area.width >= 50 {
-                    "T Playground  ·  "
-                } else {
-                    "T · "
-                };
-                lines.push(Line::styled(format!("{label}{hint}"), rail(ICE)));
-                chrome::rows(frame, footer, lines);
-            }
-        } else {
+        {
             let results = footer;
             let empty = if self.scans.pending() {
                 "Scanning…"
@@ -2235,6 +2126,7 @@ mod tests {
             );
         };
 
+        library.focus = Focus::Results;
         let cue = display(&mut library, 36, 12, downbeat, false);
         assert!(row(&cue, 3).contains("A Paused"));
         assert!(row(&cue, 7).contains("B Paused"));
@@ -2275,8 +2167,11 @@ mod tests {
         library.focus = Focus::Playback;
         library.notice = "B load failed: Invalid WAV".into();
         let footer_at_fourteen = display(&mut library, 36, 14, cursor, true);
-        assert!(row(&footer_at_fourteen, 13).contains("B load failed: Invalid WAV"));
-        assert!(row(&footer_at_fourteen, 0).contains("T Playground 2 grids"));
+        assert!(row(&footer_at_fourteen, 7).contains("B load failed: Invalid WAV"));
+        assert!(
+            row(&footer_at_fourteen, 0).contains("3 Blend")
+                && row(&footer_at_fourteen, 12).contains("Enter Smart")
+        );
         library.focus = Focus::Results;
         library.notice.clear();
 
@@ -2297,10 +2192,20 @@ mod tests {
         check_grid(&end, 9, 180_000, samples.len());
 
         library.focus = Focus::Playback;
-        let returned = display(&mut library, 36, 12, downbeat, false);
-        assert_eq!(row(&returned, 4), row(&cue, 4));
-        check_grid(&returned, 5, 123_456, downbeat);
-        check_grid(&returned, 9, 180_000, downbeat);
+        for h in [12, 14, 16] {
+            let compact = display(&mut library, 36, h, downbeat, false);
+            let deck_rows = 2 + (h - 12) / 2;
+            let grid_row = if h >= 16 { 3 } else { 2 };
+            check_grid(&compact, grid_row, 123_456, downbeat);
+            check_grid(&compact, grid_row + deck_rows, 180_000, downbeat);
+            if h >= 14 {
+                assert!(row(&compact, deck_rows).contains('█'));
+            }
+        }
+        let returned = display(&mut library, 36, 20, downbeat, false);
+        assert_eq!(row(&returned, 3), row(&cue, 4));
+        check_grid(&returned, 4, 123_456, downbeat);
+        check_grid(&returned, 10, 180_000, downbeat);
     }
 
     #[test]
@@ -2346,14 +2251,14 @@ mod tests {
         assert!(receive.pop().is_err());
     }
 
-    struct RemoveFolder(PathBuf);
+    pub(super) struct RemoveFolder(pub(super) PathBuf);
     impl Drop for RemoveFolder {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    fn sandbox(label: &str) -> RemoveFolder {
+    pub(super) fn sandbox(label: &str) -> RemoveFolder {
         let path = std::env::temp_dir().join(format!("breaking-hz-{label}-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         RemoveFolder(path.canonicalize().unwrap())
@@ -2603,12 +2508,23 @@ mod tests {
         engine: &mut crate::engine::Engine,
         deck: Deck,
         rate: u32,
+        render: impl FnMut(&mut crate::engine::Engine),
+        choose: impl FnMut(&mut Library),
+    ) -> bool {
+        library.begin_load(deck, rate);
+        finish_install(library, engine, deck, rate, render, choose)
+    }
+
+    pub(super) fn finish_install(
+        library: &mut Library,
+        engine: &mut crate::engine::Engine,
+        deck: Deck,
+        rate: u32,
         mut render: impl FnMut(&mut crate::engine::Engine),
         mut choose: impl FnMut(&mut Library),
     ) -> bool {
         let (mut loads, mut requests) = RingBuffer::new(1);
         let (mut replies, mut results) = RingBuffer::new(1);
-        library.begin_load(deck, rate);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let (deck, mut samples, grid) = loop {
             render(engine);
@@ -3354,7 +3270,7 @@ mod tests {
             key(&mut library, &mut commands, code);
         }
         assert!(mixer.pop().is_err(), "help must consume mixer input");
-        for _ in 0..100 {
+        for _ in 0..200 {
             key(&mut library, &mut commands, KeyCode::Down);
         }
         assert!(show(&mut library, &mut compact, &engine).contains("Recover a blocked load"));

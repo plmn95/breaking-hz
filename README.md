@@ -47,9 +47,8 @@ cargo run --locked -- --demo
 The browser opens with two deck strips above the results. Follow the
 highlighted **>** row, press **Enter** to open a folder, or pick a WAV
 and press **1** for cyan A or **2** for pink B. After loading, use **A**
-or **J** to play. Press **Tab** to pick another track. For Playground,
-check both grids in Prep, stop both decks, cancel queued starts and
-press **T** in the mixer.
+or **J** to play. Press **Tab** to pick another track. With one gridded deck playing,
+try **1** for Tape. Load the other deck and press **3** to blend.
 
 The deck strips show transport, seconds left and effective BPM.
 Waveforms start in deck colors. Press **N** in the mixer or Prep to
@@ -63,8 +62,11 @@ At 80 × 24 the Breaking Hz crest fits above the decks. At 130 × 40
 and 210 × 54 both headphone skulls and a five-line cassette fit too.
 The artwork works in ordinary terminal cells. Each spindle follows its
 own source position, holds on pause and follows the recorded playhead
-during Repeat. In Playground the amber sampler lane and master meter
-stay below the decks.
+during Repeat. The amber sampler lane and master meter stay below the decks.
+Each gridded deck counts bars and beats from Grid Start. Four groups of
+four steps mark sixteenths, with the current step tallest. Intro means the
+playhead is before Grid Start. No grid means you can play normally and
+use Prep to enable beat effects.
 
 ## Demo controls
 
@@ -143,7 +145,7 @@ Long tracks can take several seconds to load and must fit in memory.
 | A / J | Play or pause A / B at the current position |
 | S / K | Stop and return A / B to its cue |
 | D / L | Queue A / B against the playing deck, or press again to cancel |
-| T | In the mixer, enter Playground with two stopped, gridded WAVs |
+| T | Repeat two bars of the live mix |
 | Y | In the mixer, switch the next queue request between bar (default) and beat |
 | Z / M | Match A to B / B to A, snapping to the nearest beat if both play |
 | V / N | In the mixer, cycle waveform views / switch spectrum and deck colors |
@@ -161,40 +163,51 @@ Search accepts spaces, digits and punctuation, including ?.
 
 ### Play a live blend
 
-Load two WAVs, check both grids in Prep and cancel any queued launch.
-With both decks stopped, close the browser and press **T**. Playground
-starts paused at each Launch Cue (or Grid Start). B runs at A’s tempo
-using Re-pitch. A is audible and B starts silent. Each deck needs at
-least one beat after its cue. Both fade to a stop when either track ends.
+1. Load a gridded WAV into A, press **A** and tap **1** partway through
+   a beat. Press **2** to keep the reply, then **2** again to release.
+   Try **5** or **6**. These gestures work with either deck alone.
+2. While A plays, press **Tab**, pick a WAV and load B with **2**.
+   Check its grid with **;**. In the mixer press **3**. B starts at
+   Launch Cue or Grid Start on A’s next bar, using Re-pitch to match A.
+   A zero incoming fader rises automatically. Press **3** again to finish.
+3. When B takes over, load another track into silent A with **Tab**, then
+   **1**. Try **Enter**, **8** or **9** to start the return. Press **B**
+   to hold the band balance and **Enter** to finish from there.
 
-| Key | Playground action |
+A stopped partner needs a valid cue and both tracks need at least one
+beat left at launch. Correct an incompatible cue with **C** or **X** in
+Prep. Cancel an existing queue with **D** or **L** first. When both decks
+already play, the blend keeps their positions. Match different tempos
+with **Z** or **M** first. **Space** pauses only the playing decks and
+resumes them together. **Esc** cancels a pending creative launch.
+
+| Key | Live mixer action |
 | --- | --- |
-| Space | Run or pause both decks |
+| Space | Pause the running decks or resume just those decks |
 | Enter | Start Smart or queue a Smart finish on loop return |
-| H | Hold the current low, mid and high balance while both records advance |
-| K / J | Finish by the next bar with Quick or start a longer Journey |
-| D / F | Trade highs / mids between decks while playing |
+| B | Hold the current low, mid and high balance while both records advance |
+| 8 / 9 | Finish by the next bar with Quick or start a longer Journey |
+| , / . | Trade highs / mids between decks while playing |
 | X | Toggle automatic tape echo for trades, Smart and Journey |
-| L | Arm a two-bar mix loop, cancel while armed or release at the next wrap |
+| T | Arm a two-bar mix loop, cancel while armed or release at the next wrap |
 | 1 | Throw the current audible beat into tape echo and a one-bar reply |
 | 5 | Scatter the beat into syncopated quarter-beat slices |
 | 6 | Bloom into a sustained, modulated reverb wash |
 | 7 | Recall a Ghost of the outgoing deck from the last completed handoff |
 | 2 | Lock the pending or playing reply in phase, or release into a tail |
-| M | Bypass or restore Smart Master |
+| C | Bypass or restore Smart Master |
 | Esc | Fade out effects, forget captures and hold the current band balance |
 | 3 | Start a blend next bar, then press again to finish over two bars |
 | ← / → | Move mids and choose A / B as the finish destination |
 | ↑ / ↓ | Move highs toward B / A independently |
 | 4 | Swap the bass on the next bar |
 | Q/W, E/R and U/I, O/P | Trim volume and low EQ on A and B |
-| ? | Show Playground help |
-| T | Fade out and return both decks to Grid Start in the ordinary mixer |
+| ? | Show help |
 
 #### Trade highs and mids
 
-Press **Space**, then **D** to bring B’s hats over A’s kick. Tap **F** on
-an offbeat and **F** again on the snare. Press **L** and wait for
+During the blend press **,** to bring B’s hats over A’s kick. Tap **.** on
+an offbeat and **.** again on the snare. Press **T** and wait for
 **Repeat**. Now **Enter** queues a Smart finish at the next wrap.
 If you press **Enter** while **Armed**, the loop is canceled and Smart
 starts right away.
@@ -203,7 +216,7 @@ Each tap trades the lead of one band over 20 ms, even mid-ramp. The
 letters beside the bands show who leads. On small screens the number
 shows that deck’s share of the band. Bass and destination stay put.
 Use the arrows to fine-tune and **4** to queue the bass. During a finish,
-press **H** before trading. During Repeat, release the loop first.
+press **B** before trading. During Repeat, release the loop first.
 
 The player checks the next beat at each deck’s matched speed and volume.
 If the requested band is too quiet, the mix stays put. Check the trim or
@@ -215,9 +228,9 @@ new sends and manual sampler gestures take priority.
 
 #### Stay in a blend
 
-Press **Space**, then **Enter**. Smart heads for the other deck and
+Press **Enter** while playing. Smart heads for the other deck and
 finishes within eight bars. Listen as the incoming rhythm joins the mix.
-Press **H** when you want to stay there. Both records keep moving in time.
+Press **B** when you want to stay there. Both records keep moving in time.
 Use **←** or **→** to choose A or B and adjust mids, **↑** or **↓** to
 adjust highs and **4** to trade bass. Press **Enter** to plan again from
 the current sound and positions, even to return to the original deck.
@@ -238,16 +251,16 @@ when the other deck plays solo.
 
 #### Choose the pace
 
-- **K** takes you to the destination by the next bar. Quick adds no echo.
+- **8** takes you to the destination by the next bar. Quick adds no echo.
 - **Enter** starts Smart. It takes up to eight bars and usually two when
   neither track has a clear change ahead. Repeated presses leave the plan
   alone. If you kept tapping through the exit, let a beat pass before you
-  use Enter for the return. Use **K** to shorten a plan.
-- **J** starts Journey. It aims for the 16th bar line and can wait up to
+  use Enter for the return. Use **8** to shorten a plan.
+- **9** starts Journey. It aims for the 16th bar line and can wait up to
   the 32nd for a later change. An early bass swap leaves both decks in the
   mix. The incoming highs enter first. When there is room, the decks trade
   the midrange for four bars around the swap. Watch **MID A** and **MID B**.
-  Press **H** to keep that balance or **L** to repeat what you heard.
+  Press **B** to keep that balance or **T** to repeat what you heard.
 
 Smart and Journey send short accents from the outgoing track into a
 filtered, beat-synced tape echo. **X** stops new sends or turns them
@@ -261,31 +274,32 @@ instruments, check key compatibility or guarantee a drop.
 
 #### Repeat what you heard
 
-Press **L** to hold the blend and arm a loop through the end of the
+Press **T** to hold the blend and arm a loop through the end of the
 current bar. A tap exactly on a bar line includes the new bar. The player
-waits for two complete live bars after entry or Clear. It needs room to
-resume before either record ends. Press **L** again or **H** while armed
-to stay live in Hold.
+waits for two complete live bars after loading or Clear. It needs room to
+resume before either record ends. Press **T** again or **B** while armed
+to stay live in Hold. A successful launch or finish before Repeat begins
+cancels the pending loop. A rejected launch leaves it armed.
 
 During Repeat, you hear the captured stereo mix with trims, effects and
 mastering. The waveforms show each source at its replay position. The
 meters and band shares follow the recording. A short ramp smooths each wrap.
 Both live sources and the sampler wait at the seam. Steering, trims,
 master changes and sampler commands are locked. **Space** pauses replay.
-Press **L** to release at the next wrap or **Enter** to release and start
-a new Smart finish there. **Esc** returns immediately, clears captures
-and fades effects. Leaving Playground discards the loop. **2** still
+Press **T** to release at the next wrap. During a blend, **Enter**
+releases and starts a new Smart finish there. **Esc** returns immediately, clears captures
+and fades effects. **2** still
 controls a single sampler reply during live playback.
 
 #### Blend manually
 
-Try **Space**, then **3**. The first bar of the blend brings in highs
+Press **3** while playing. The first bar of the blend brings in highs
 and some mids, then holds until you steer or finish. The cyan and pink
 bars show each deck’s share of the lows, mids and highs. Compact mode
 shows the leading deck and its share of each band. An **=** means an
 even split. Watch the destination before pressing **3** again. Steering
 locks during the finish. After the handoff, **3** opens the return blend.
-Manual trims persist through handoffs. Leaving restores the mixer settings.
+The outgoing fader closes at handoff. Low EQ stays where you set it.
 
 On the second **3**, watch for **Smooth** or **Drop** and the destination.
 Both finishes take two bars. The loader measures bass and full-band power
@@ -300,11 +314,10 @@ accurate grids and can miss gradual or offbeat drops.
 
 The bottom segments show A in cyan and B in pink after band blending,
 volume and low EQ. L/M/H stand for low, mid and high. The center shows
-output peak and dynamic gain reduction in dB. **Smart Master** starts on
-each time you enter Playground. It compares active 200 ms windows and
+output peak and dynamic gain reduction in dB. **Smart Master** starts enabled. It compares active 200 ms windows and
 cuts only the louder deck by up to 4 dB. It never boosts quiet sections.
 Sustained extra power from overlapping decks or effects can reduce the
-mix by another 2 dB, easing back on solo. **M** bypasses both adjustments.
+mix by another 2 dB, easing back on solo. **C** bypasses both adjustments.
 Peak protection stays on. These are power estimates, so use the trims
 to fine-tune the balance by ear.
 
@@ -415,7 +428,7 @@ record follows identical WAV contents across names, decks, and restarts. On macO
 If a save fails, check that the state directory is writable and press Y
 to retry. WAV files remain untouched.
 
-Both decks need grids for queueing or tempo matching. Start the outgoing
+Both decks need grids for queueing, blending or tempo matching. Start the outgoing
 deck and pause the incoming one before queueing. Switch timing with **Y**
 before pressing **D** or **L**. Changing timing leaves an existing queue
 alone. Pausing the reference or starting the incoming deck cancels the queue.
@@ -443,12 +456,12 @@ Both mixer waveforms scroll through four seconds of playback under fixed
 playheads a quarter of the way across. Taller views show low, mid and high
 frequencies in purple, green and gold. Brighter grid lines mark bar starts.
 Ghostty, Rex and Kitty use inline images at 36 × 18 or larger in the mixer
-and 36 × 15 in Prep. Other terminals, tmux and screen use cells. Compact
-views use `│` for beats and `┃` for bars. From 14 rows, the mixer also
-shows full-track overviews. Use **V** to cycle available views.
+and 36 × 15 in Prep. Other terminals, tmux and screen use cells. At 12–17
+rows, use **V** to cycle from the sixteenth-note counters to the classic
+grid, with `│` for beats and `┃` for bars. Full-track overviews appear
+from 14 rows and scrolling detail from 16 rows.
 
-Sync uses re-pitch without key lock. Phrase selection, transitions and
-fader moves are manual. The browser only plays local files.
+Sync uses re-pitch without key lock. Use the mixer for manual or automatic transitions. The browser only plays local files.
 
 The first successful load in a session sets its fader to 100. Later loads
 start at zero. Lower a playing deck's fader to zero and let the fade finish
@@ -493,7 +506,7 @@ phase against offbeat bass, automatic bar selection, drift correction,
 beat queues, pause, waveform markers, graphics cleanup and hangup detection.
 Grid choice tests cover both timelines, cancellation during playback,
 keyboard focus, cue retention and stale saves.
-Generated stereo WAVs exercise Playground key dispatch, distinct effects,
+Generated stereo WAVs exercise live mixer key dispatch, distinct effects,
 muted-deck isolation, late Keep, both handoff directions, dry output after
 Clear, cue alignment, track end and the 36 × 12 scene. Generated signals
 also check off-bar wraps, Smooth and Drop timing, manual overrides,
@@ -501,7 +514,7 @@ Smart Master bypass, band meters and resizing through 72 × 24.
 Unequal-tempo stereo tests check Smart in both directions, Hold and
 replanning, Quick and Journey deadlines, loop seams, return positions,
 pause, Clear and reentry.
-Offscreen terminal tests exercise the browser, mixer and Playground at
+Offscreen terminal tests exercise the browser and live mixer at
 36 × 12, 80 × 24, 130 × 40 and 210 × 54. They check Unicode selection,
 spindle motion, paused positions, cell waveforms and the space reserved
 for inline images. These tests do not capture a live terminal or assess

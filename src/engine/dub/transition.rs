@@ -176,8 +176,8 @@ impl Dub {
             b.schedule(2, now, 4 * beat, high).finish = finish;
             b.schedule(1, now, 8 * beat, mid).finish = finish;
             let bar = 4. * self.beat;
-            let swap = (plan.landing as f64 / bar).round() as usize;
-            let edge = |n: usize| (n as f64 * bar).round() as usize;
+            let swap = ((plan.landing as f64 + self.live.phase_shift) / bar).round() as usize;
+            let edge = |n: usize| (n as f64 * bar - self.live.phase_shift).round() as usize;
             plan.replies = [swap + 1, swap.saturating_sub(4)]
                 .into_iter()
                 .find(|&n| edge(n) >= now + 8 * beat && edge(n + 3) + beat < release)
@@ -251,6 +251,17 @@ impl Dub {
             bytes[1] = p.reason;
             bytes[2] = beats_left(p.landing.saturating_sub(self.frame), self.beat);
             bytes[3] = beats_left(p.exit.saturating_sub(self.frame), self.beat);
+        }
+        if self.blend.finish && self.plan.is_none() {
+            let exit = self
+                .blend
+                .moves
+                .iter()
+                .flatten()
+                .map(|m| m.start + m.duration)
+                .max()
+                .unwrap_or(self.frame);
+            bytes[3] = beats_left(exit.saturating_sub(self.frame), self.beat);
         }
         (bytes[4], bytes[5]) = self.history.feedback(self.frame, self.beat);
         bytes[6] = if !self.auto_echo {

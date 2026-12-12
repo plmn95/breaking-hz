@@ -6,36 +6,44 @@ use crate::engine::{
 
 use crate::chrome::{AMBER, BG, DECK, DIM};
 pub(super) const HELP: &[&str] = &[
-    "Playground   T returns to mixer",
-    "Space starts or pauses both.",
-    "D trades highs. F trades mids.",
-    "Try D over A’s kick, F offbeat,",
-    "then F again on the snare.",
-    "L arms the loop. Wait for Repeat,",
+    "Live mixer · Tab for tracks",
+    "Play A. Tap 1 for Tape, 2 to keep.",
+    "Tab, load B with 2. Try 3 or Enter.",
+    "A stopped deck joins next bar.",
+    "Its zero fader rises automatically.",
+    "D/L cancels a queue. Z/M matches",
+    "two running tracks before a blend.",
+    "After handoff, Tab to replace the",
+    "silent deck and blend back.",
+    "Space pauses/resumes playing decks.",
+    ", trades highs. . trades mids.",
+    "Try , over A’s kick, . offbeat,",
+    "then . again on the snare.",
+    "T arms the loop. Wait for Repeat,",
     "then Enter queues Smart at wrap.",
     "Quiet band? Check trims or wait.",
     "X also controls trade echoes.",
     "Enter Smart finish within 8 bars.",
     "Enter locks the timing. Repeating",
     "it leaves the finish in place.",
-    "K exits by the next bar.",
-    "J blends for 16–32 bars or until",
+    "8 exits by the next bar.",
+    "9 blends for 16–32 bars or until",
     "the shorter track runs out.",
     "Mids trade places for four bars",
-    "when there’s room. H keeps the mix.",
+    "when there’s room. B keeps the mix.",
     "Tip suggests a bass swap. The end",
     "is when one deck plays solo.",
     "X toggles automatic tape echo.",
     "Smart and Journey send outgoing",
     "mids. Manual effects take over.",
-    "H holds the mix. Both decks play.",
+    "B holds the mix. Both decks play.",
     "← A  B → pick the destination.",
     "Enter to finish from here.",
-    "L loops two bars through this bar.",
+    "T loops two bars through this bar.",
     "Wait for two full bars after Esc.",
-    "L again cancels or exits at wrap.",
-    "During repeat only Space, L, Esc,",
-    "Enter (finish on return), T and",
+    "T again cancels or exits at wrap.",
+    "During repeat only Space, T, Esc,",
+    "Enter (finish on return) and",
     "help/quit work. Esc resumes live.",
     "1 Tape echoes this audible beat.",
     "5 Scatter chops it into quarters.",
@@ -54,7 +62,7 @@ pub(super) const HELP: &[&str] = &[
     "3 Finish over two bars.",
     "Drop repeats before a bass lift.",
     "Manual FX favor Smooth.",
-    "M toggles Smart Master leveling.",
+    "C toggles Smart Master leveling.",
     "Center dB shows overlap reduction.",
     "L/M/H show audible band levels.",
     "Q/W U/I trim volume A / B.",
@@ -64,14 +72,14 @@ pub(super) fn command(key: KeyCode) -> Option<Command> {
     use KeyCode::*;
     Some(match key {
         Enter => Command::Transition(Pace::Smart),
-        Char('j' | 'J') => Command::Transition(Pace::Journey),
-        Char('k' | 'K') => Command::Transition(Pace::Quick),
-        Char('d' | 'D') => Command::TradeHighs,
-        Char('f' | 'F') => Command::TradeMids,
-        Char('h' | 'H') => Command::Hold,
-        Char('l' | 'L') => Command::LoopMix,
+        Char('9') => Command::Transition(Pace::Journey),
+        Char('8') => Command::Transition(Pace::Quick),
+        Char(',') => Command::TradeHighs,
+        Char('.') => Command::TradeMids,
+        Char('b' | 'B') => Command::Hold,
+        Char('t' | 'T') => Command::LoopMix,
         Char('x' | 'X') => Command::AutoEcho,
-        Char('m' | 'M') => Command::SmartMaster,
+        Char('c' | 'C') => Command::SmartMaster,
         Char(' ') => Command::DubToggle,
         Char('1') => Command::Throw(Gesture::Tape),
         Char('2') => Command::Keep,
@@ -89,7 +97,6 @@ pub(super) fn command(key: KeyCode) -> Option<Command> {
 
 pub(super) struct Scene {
     pub state: u64,
-    pub waiting: bool,
     data: u64,
     timeline: [u8; 8],
     meters: [u8; 8],
@@ -100,7 +107,6 @@ impl Default for Scene {
     fn default() -> Self {
         Self {
             state: 0,
-            waiting: false,
             data: 0,
             timeline: [0; 8],
             meters: [0; 8],
@@ -110,13 +116,10 @@ impl Default for Scene {
     }
 }
 impl Scene {
-    pub fn active(&self) -> bool {
-        self.waiting || self.state != 0
+    pub fn looping(&self) -> bool {
+        self.timeline[4] > 0
     }
     pub fn update(&mut self, audio: &AudioState) {
-        if audio.playground_reply.swap(false, Acquire) {
-            self.waiting = false;
-        }
         self.state = audio.dub.load(Acquire);
         if self.state == 0 {
             self.meters = [0; 8];
@@ -171,6 +174,7 @@ impl Scene {
         library: &Library,
         positions: [TrackPosition; 2],
         channels: [ChannelStatus; 2],
+        cursors: [f64; 2],
     ) {
         let area = frame.area();
         let pixels = library.show_live_pixels(area.width, area.height);
@@ -187,103 +191,165 @@ impl Scene {
             "PAUSE"
         };
         let mut lines = Vec::new();
-        if layout.is_some() {
-            lines.push(Line::styled(
-                format!(
-                    " ▓ PLAYGROUND  {transport}   Space Start/Pause   T Exit   ? Help   ^C Quit"
-                ),
-                chrome::rail(ICE),
-            ));
+        let timing = if library.timing == LaunchTiming::Bar {
+            "Bar"
         } else {
-            lines.push(Line::styled(
-                format!("▓ PLAYGROUND {transport} Space T Exit ?"),
-                chrome::rail(ICE),
-            ));
-        }
-        for (i, color) in DECK.into_iter().enumerate() {
-            let Some(track) = &library.tracks[i] else {
-                return;
-            };
-            let pos = positions[i];
-            let volume = state >> (24 + i * 16) & 127;
-            let eq = state >> (32 + i * 16) & 127;
-            let name = ["A", "B"][i];
-            let remaining = library.remaining(i, pos, rate);
-            let bpm = format_bpm(pos.bpm_milli);
-            if layout.is_some() {
-                lines.push(chrome::deck_strip(
-                    i,
-                    Span::raw(transport),
-                    remaining,
-                    &bpm,
-                    &track.name,
-                    false,
-                    area.width,
-                ));
+            "Beat"
+        };
+        let finishing = data >> 25 & 1 != 0;
+        let holding = data >> 24 & 1 != 0 && !finishing;
+        let [pace, why, beats, exit, mode, left, echo, flags] = self.timeline;
+        let mut header = Line::default().style(chrome::rail(ICE));
+        if area.width >= 72 {
+            header.push_span(" MIXER  ");
+            header.push_span(chrome::key("A/J", ICE));
+            header.push_span(" Play  ");
+            header.push_span(chrome::key("Space", ICE));
+            header.push_span(
+                if transport == "PAUSE"
+                    && (mode >= 2 || state & crate::engine::dub::CAN_RESUME != 0)
+                {
+                    " Resume  "
+                } else {
+                    " Pause  "
+                },
+            );
+            header.push_span(chrome::key("Tab", ICE));
+            header.push_span(" Tracks  ");
+            let (key, action) = if mode >= 2 {
+                ("T", " Exit  ")
+            } else if finishing {
+                ("3", " Hold  ")
+            } else if holding {
+                ("3", " Finish  ")
             } else {
+                ("3", " Blend  ")
+            };
+            header.push_span(chrome::key(key, AMBER));
+            header.push_span(action);
+            header.push_span(chrome::key("?", ICE));
+            header.push_span(format!(" Help  Y {timing}  V/N"));
+            for extra in [
+                " View",
+                "  D/L Queue  F/; Prep",
+                "  Z/M Sync  / Find",
+                "  Ctrl+C Quit",
+            ] {
+                if header.width() + extra.len() > usize::from(area.width) {
+                    break;
+                }
+                header.push_span(extra);
+            }
+        } else {
+            header.push_span(format!("MIXER A/J Tab ? Y {timing} 3 Blend T Loop"));
+        }
+        lines.push(header);
+        for (i, color) in DECK.into_iter().enumerate() {
+            let pos = positions[i];
+            let Some(track) = &library.tracks[i] else {
                 lines.push(Line::styled(
-                    format!(
-                        "{name} V{volume} L{eq} ▸{} {remaining}s {bpm}b {}",
-                        channels[i].level, track.name
-                    ),
+                    format!("{} Empty · Tab then {} Load", ["A", "B"][i], i + 1),
                     chrome::rail(color),
                 ));
-            }
+                let extra = layout.map_or(
+                    1 + usize::from(area.height >= 14) + usize::from(area.height >= 16),
+                    |l| usize::from(l.rows) + 2 + usize::from(area.width < 72),
+                );
+                lines.resize(lines.len() + extra, Line::default());
+                continue;
+            };
             let grid = track
                 .prep
                 .map(|p| BeatGrid::new(rate, p.bpm, Prep::frame(p.anchor, rate)));
+            let counter = steps(track.prep, rate, cursors[i]);
+            let bpm = if pos.bpm_milli == 0 {
+                "—".into()
+            } else {
+                format_bpm(pos.bpm_milli)
+            };
+            let strip = chrome::deck_strip(
+                i,
+                if pos.armed {
+                    Span::styled(
+                        format!("Q{:.1}s", library.launch_wait as f64 / f64::from(rate)),
+                        AMBER,
+                    )
+                } else {
+                    Span::raw(track.status(pos))
+                },
+                library.remaining(i, pos, rate),
+                &bpm,
+                &track.name,
+                track.bar_label == "Check beat 1",
+                if layout.is_some() && area.width >= 72 {
+                    area.width - 28
+                } else {
+                    area.width
+                },
+            );
+            lines.push(strip);
             let mut view = library.mix_view(i, track, pos, rate, grid.as_ref());
+            view.cursor = cursors[i];
+            let ch = channels[i];
             if let Some(l) = layout {
-                view.palette = [Palette::DeckA, Palette::DeckB][i];
+                if area.width < 72 {
+                    lines.push(Line::styled(counter, color));
+                }
                 let mode = Detail::mode(pixels, !library.detail_classic);
                 track.append_detail(&mut lines, &view, area.width, l.rows, color, mode);
-            } else if area.height >= 21
-                && let Some(spectrum) = &track.spectrum
-            {
-                view.palette = [Palette::DeckA, Palette::DeckB][i];
-                let rows = ((area.height - 14 - meter_rows) / 2).min(12);
-                lines.extend(spectrum.text(&view, area.width.into(), rows.into()));
-            } else {
-                let [wave, markers] = track.wave.detail(
-                    area.width,
-                    view.frames_per_second,
-                    track.length,
-                    pos.source_frame(),
-                    grid.as_ref(),
-                    color,
-                );
-                lines.push(wave);
-                if area.height >= 14 {
-                    lines.push(markers);
-                }
-            }
-            if area.height >= 16 {
                 lines.push(track.wave.overview(
                     area.width,
                     track.length,
-                    pos.cursor,
+                    cursors[i] as usize,
                     chrome::OVERVIEW[i],
                 ));
-            }
-            if layout.is_some() {
-                // Playground reports band-weighted faders separately from the player's trims.
-                let trims = ChannelStatus {
-                    fader: volume as u8,
-                    bass_eq: eq as u8,
-                    ..channels[i]
-                };
                 lines.push(mixer_line(
-                    trims,
+                    ch,
                     &mixer_keys(i, 0, 1),
                     &mixer_keys(i, 2, 3),
                     color,
                     area.width,
                 ));
+            } else {
+                // At 12–17 rows, classic view trades the steps for the exact
+                // beat grid. Keep an overview whenever a third row fits.
+                let detail = || {
+                    track.wave.detail(
+                        area.width,
+                        view.frames_per_second,
+                        track.length,
+                        cursors[i],
+                        grid.as_ref(),
+                        color,
+                    )
+                };
+                if library.detail_classic && grid.is_some() {
+                    let [wave, markers] = detail();
+                    if area.height >= 16 {
+                        lines.push(wave);
+                    }
+                    lines.push(markers);
+                } else {
+                    lines.push(Line::styled(
+                        format!("{counter} V{} L{}", ch.fader, ch.bass_eq),
+                        color,
+                    ));
+                    if area.height >= 16 {
+                        let [wave, _] = detail();
+                        lines.push(wave);
+                    }
+                }
+                if area.height >= 14 {
+                    lines.push(track.wave.overview(
+                        area.width,
+                        track.length,
+                        cursors[i] as usize,
+                        chrome::OVERVIEW[i],
+                    ));
+                }
             }
         }
         let dest = usize::from(data >> 26 & 1 != 0);
-        let finishing = data >> 25 & 1 != 0;
-        let holding = data >> 24 & 1 != 0 && !finishing;
         let action = if finishing {
             if data >> 30 & 1 != 0 {
                 "Drop"
@@ -300,7 +366,6 @@ impl Scene {
         } else {
             "4 Bass"
         };
-        let [pace, why, beats, exit, mode, left, echo, flags] = self.timeline;
         let reply = flags & 0x7f;
         let repeated = flags >> 7 != 0;
         let target = ["A", "B"][dest];
@@ -312,9 +377,40 @@ impl Scene {
                 format!("{n} beats")
             }
         };
-        let message = if mode > 0 {
+        let message = if mode == 0
+            && let Some(i) = positions.iter().position(|p| p.armed)
+        {
+            format!(
+                "{} queued {} · {} cancel",
+                if state >> 15 & 1 != 0 {
+                    "Blend"
+                } else {
+                    "Launch"
+                },
+                ["A", "B"][i],
+                ["D", "L"][i]
+            )
+        } else if mode > 0 {
             let state = ["", "Armed", "Repeat", "Release", "Release+Smart"][mode as usize];
-            format!("L {state} {} → {target}", beats_left(left))
+            format!("T {state} {} → {target}", beats_left(left))
+        } else if !positions.iter().any(|p| p.playing) && !holding && !finishing {
+            "A / J Play · Tab Tracks".into()
+        } else if positions.iter().filter(|p| p.playing).count() == 1 && !holding && !finishing {
+            let i = usize::from(positions[1].playing);
+            if positions[i].bpm_milli == 0 {
+                format!("No grid · {} Prep", ["F", ";"][i])
+            } else if library.tracks[1 - i].is_none() {
+                format!("Solo {} · Tab load {}", ["A", "B"][i], 2 - i)
+            } else {
+                format!("Solo {} · 3 Blend → {}", ["A", "B"][i], ["B", "A"][i])
+            }
+        } else if !holding && !finishing && channels.iter().filter(|ch| ch.fader > 0).count() == 1 {
+            let i = usize::from(channels[0].fader == 0);
+            format!(
+                "Solo {} · Tab replace {} or 3 Blend",
+                ["A", "B"][i],
+                ["B", "A"][i]
+            )
         } else if pace == 2 {
             format!("Quick → {target} in {}", beats_left(exit))
         } else if pace > 0 {
@@ -331,42 +427,59 @@ impl Scene {
             } else {
                 format!("{name} → {target} · Solo in {}", beats_left(exit))
             }
-        } else if finishing || data >> 28 & 1 != 0 {
+        } else if finishing {
+            format!("{action} → {target} · Solo in {exit}b")
+        } else if data >> 28 & 1 != 0 {
             format!("{action} → {target}   {bass}")
         } else {
             format!("{action} → {target} · Tip {reason} · {beats}b")
         };
         let keys = match mode {
-            1 => "L Cancel  H Hold  Enter Finish now",
-            2.. => "Locked · L Exit  Enter Finish  Esc",
-            _ if repeated && pace == 2 => "Quick set  H Hold  L Loop",
-            _ if repeated && pace > 0 => "Already set  K Quick  H Hold  L Loop",
+            2.. if !holding => "Locked · T Exit",
+            1 => "T Cancel  B Hold  Enter Finish now",
+            2.. => "Locked · T Exit  Enter Finish",
+            _ if repeated && pace == 2 => "Quick set  B Hold  T Loop",
+            _ if repeated && pace > 0 => "Already set  8 Quick  B Hold  T Loop",
             _ if repeated && !holding => "Solo · Wait a beat to return",
-            _ if pace == 2 => "H Hold  L Loop  J Journey",
-            _ if pace > 0 => "K Quick  H Hold  L Loop  Committed",
-            _ if holding => "Enter Finish  ← A  B →  L Loop",
-            _ if area.width < 72 => "Enter Smart J Journey K Quick L Loop",
-            _ => "Enter Smart  H Hold  L Loop  4 Bass",
+            _ if pace == 2 => "B Hold  T Loop  9 Journey",
+            _ if pace > 0 => "8 Quick  B Hold  T Loop  Committed",
+            _ if holding => "Enter Finish  ← A  B →  T Loop",
+            _ if area.width < 72 => "Enter Smart 9 Journey 8 Quick T Loop",
+            _ => "Enter Smart  B Hold  T Loop  4 Bass",
         };
-        let mut status = vec![Span::styled(message, Style::new().fg(DECK[dest]).bold())];
+        let mut status = vec![Span::styled(
+            message,
+            Style::new()
+                .fg(if mode > 0 { AMBER } else { DECK[dest] })
+                .bold(),
+        )];
         if mode == 0 && area.width >= 72 {
             let choices = match pace {
-                1 => "J Journey",
+                1 => "9 Journey",
                 2 | 3 => "",
-                _ => "K Quick  J Journey",
+                _ => "8 Quick  9 Journey",
             };
-            status.push(Span::raw(format!("   {choices}  3 Manual")));
+            status.push(Span::raw(format!("   {choices}")));
         }
         let notice = match (data >> 56) as u8 {
-            trade_notice::PAUSED if transport == "PAUSE" => "D/F paused · Space to play",
-            trade_notice::FINISHING if finishing => "D/F locked · H to hold first",
-            trade_notice::A_MIDS => "A mids quiet · F skipped",
-            trade_notice::B_MIDS => "B mids quiet · F skipped",
-            trade_notice::A_HIGHS => "A highs quiet · D skipped",
-            trade_notice::B_HIGHS => "B highs quiet · D skipped",
+            trade_notice::PAUSED if transport == "PAUSE" => ",/. paused · Space to play",
+            trade_notice::FINISHING if finishing => ",/. locked · B to hold first",
+            trade_notice::A_MIDS => "A mids quiet · . skipped",
+            trade_notice::B_MIDS => "B mids quiet · . skipped",
+            trade_notice::A_HIGHS => "A highs quiet · , skipped",
+            trade_notice::B_HIGHS => "B highs quiet · , skipped",
             _ => "",
         };
-        if !notice.is_empty() && mode < 2 && transport != "END" {
+        if mode == 0
+            && let Some(load) = &library.loading
+        {
+            lines.push(Line::styled(
+                format!("{} loading {}", deck_name(load.deck), load.name),
+                AMBER,
+            ));
+        } else if !library.notice.is_empty() && mode == 0 {
+            lines.push(Line::styled(library.notice.clone(), AMBER));
+        } else if !notice.is_empty() && mode < 2 && transport != "END" {
             lines.push(Line::styled(notice, Style::new().fg(AMBER).bold()));
         } else {
             lines.push(Line::from(status));
@@ -376,10 +489,10 @@ impl Scene {
             let i = usize::from(percent >= 50);
             Span::styled(if percent == 50 { "=" } else { ["A", "B"][i] }, DECK[i])
         };
-        if layout.is_some() {
+        if area.width >= 72 {
             let n = usize::from((area.width - 45) / 3).min(48);
             let mut bars = vec![Span::styled(" A ", DECK[0])];
-            for (i, key) in [" LOW ", " F MID ", " D HIGH "].into_iter().enumerate() {
+            for (i, key) in [" LOW ", " . MID ", " , HIGH "].into_iter().enumerate() {
                 let share = ((data >> (8 * i)) & 255).min(100) as usize;
                 let pink = (n * share + 50) / 100;
                 bars.push(Span::raw(key));
@@ -392,7 +505,7 @@ impl Scene {
             lines.push(Line::from(bars));
         } else {
             let mut bands = Vec::new();
-            for (i, label) in ["Low ", " F Mid ", " D High "].into_iter().enumerate() {
+            for (i, label) in ["Low ", " . Mid ", " , High "].into_iter().enumerate() {
                 let b = ((data >> (8 * i)) & 255).min(100);
                 bands.push(Span::raw(label));
                 bands.push(lead(8 * i));
@@ -423,16 +536,25 @@ impl Scene {
         } else {
             "2 Keep"
         };
-        let label = if mode >= 2 {
-            "Mix, FX and trims locked".into()
+        let label = if mode > 0 && !library.notice.is_empty() {
+            library.notice.clone()
+        } else if mode >= 2 && transport == "PAUSE" {
+            "Paused · Space resumes Repeat".into()
+        } else if mode >= 2 {
+            format!(
+                "Bar {}/2 · Mix & trims locked",
+                if left > 4 { 1 } else { 2 }
+            )
         } else if state >> 39 & 1 != 0 {
-            "Track ended · T returns to mixer".into()
+            "Track ended · A/J restart".into()
         } else if data >> 54 & 1 != 0 {
             "Ghost unavailable · finish blend".into()
         } else if reply > 0 && self.shape() == 0 && stage == 0 {
-            format!("MID {}  Bar {reply}/4  H Hold", lead(8).content)
+            format!("MID {}  Bar {reply}/4  B Hold", lead(8).content)
+        } else if stage == 0 && !positions.iter().any(|p| p.playing && p.bpm_milli > 0) {
+            "A/J Play · F/; Prep".into()
         } else if stage == 0 && self.shape() == 0 {
-            "1 Catch a beat".into()
+            "1 Catch · 2 Keep".into()
         } else {
             format!("{gesture} {} · {status}  {hint}", 1 + (state >> 22 & 3))
         };
@@ -453,7 +575,7 @@ impl Scene {
                 },
             ));
         }
-        if layout.is_some() {
+        if area.width >= 72 && data >> 54 & 1 == 0 {
             sampler.push(Span::raw(if data >> 55 & 1 != 0 {
                 "   Ghost ready"
             } else {
@@ -461,29 +583,67 @@ impl Scene {
             }));
         }
         lines.push(Line::from(sampler));
-        let gestures = if mode >= 2 {
+        let gestures = if mode >= 2 && transport == "PAUSE" {
+            "Space Resume   Esc Return now"
+        } else if mode >= 2 {
             "Space Pause   Esc Return now"
         } else {
             "1 Tape  5 Scatter  6 Bloom  7 Ghost"
         };
         let prompt = if mode >= 2 {
-            "REPLAYING TWO BARS"
+            if transport == "PAUSE" {
+                "TWO BARS PAUSED"
+            } else {
+                "REPLAYING TWO BARS"
+            }
         } else if transport == "END" {
-            "T Return to mixer"
+            "Tab Tracks"
+        } else if positions.iter().all(|p| !p.playing) {
+            "1 Tape · 2 Keep · 3 Blend"
+        } else if !holding && !finishing && !positions.iter().all(|p| p.playing) {
+            "Tab Tracks · ? Help"
         } else if finishing {
-            "H Hold to trade highs and mids"
+            "B Hold to trade highs and mids"
         } else {
-            "D Trade highs   F Trade mids"
+            ", Trade highs   . Trade mids"
         };
         if let Some(l) = layout {
             lines.push(Line::styled(
-                format!("{keys}  {gestures}"),
+                if area.width < 72 {
+                    gestures.into()
+                } else {
+                    format!("{keys}  {gestures}")
+                },
                 chrome::rail(chrome::ICE),
             ));
+            if area.width < 72 {
+                lines.push(Line::styled(keys, chrome::rail(ICE)));
+            }
             debug_assert_eq!(lines.len(), usize::from(l.tape_y() - body.y));
             chrome::rows(frame, body, lines);
+            for (i, track) in library.tracks.iter().enumerate() {
+                if area.width >= 72
+                    && let Some(t) = track
+                {
+                    let y = l.deck_y(i as u16) - 1;
+                    frame.render_widget(
+                        ratatui::widgets::Clear,
+                        Rect::new(area.width - 28, y, 28, 1),
+                    );
+                    frame.render_widget(
+                        Line::styled(
+                            format!(" {}", steps(t.prep, rate, cursors[i])),
+                            chrome::rail(DECK[i]),
+                        ),
+                        Rect::new(area.width - 28, y, 28, 1),
+                    );
+                }
+            }
             if pixels {
                 for i in 0..2 {
+                    if library.tracks[i as usize].is_none() {
+                        continue;
+                    }
                     chrome::image_lane(
                         frame,
                         l.deck_y(i),
@@ -511,6 +671,14 @@ impl Scene {
                     ratatui::layout::Rect::new(0, l.tape_y() + l.tape / 2, area.width, 1),
                 );
             }
+            if area.height >= 28 {
+                for (i, pos) in positions.into_iter().enumerate() {
+                    frame.render_widget(
+                        transport_keys(i, pos, area.width),
+                        Rect::new(0, area.height - meter_rows - 2 + i as u16, area.width, 1),
+                    );
+                }
+            }
             self.draw_meters(frame, meter_rows);
             return;
         }
@@ -532,16 +700,6 @@ impl Scene {
                 }
             )));
         }
-        if area.height >= 19 {
-            lines.push(Line::styled(
-                "A   Q/W Volume   E/R Low EQ",
-                Style::new().fg(DECK[0]),
-            ));
-            lines.push(Line::styled(
-                "B   U/I Volume   O/P Low EQ",
-                Style::new().fg(DECK[1]),
-            ));
-        }
         chrome::rows(frame, body, lines);
         self.draw_meters(frame, meter_rows);
     }
@@ -554,9 +712,9 @@ impl Scene {
         let center = area.width - 2 * side;
         let enabled = self.data >> 29 & 1 != 0;
         let label = if enabled {
-            format!("M -{:.1}dB", self.meters[7] as f32 / 10.)
+            format!("C -{:.1}dB", self.meters[7] as f32 / 10.)
         } else {
-            "M BYPASS".into()
+            "C BYPASS".into()
         };
         for row in 0..rows {
             let y = area.height - rows + row;
@@ -628,18 +786,19 @@ pub(super) struct Stage {
 }
 impl Stage {
     pub fn deck_y(self, i: u16) -> u16 {
-        self.logo + 2 + i * (3 + self.rows)
+        self.logo + 2 + i * (3 + self.rows) + (1 + i) * u16::from(self.width < 72)
     }
     fn tape_y(self) -> u16 {
-        self.logo + 11 + 2 * self.rows
+        self.logo + 11 + 2 * self.rows + 3 * u16::from(self.width < 72)
     }
 }
 pub(super) fn stage(width: u16, height: u16) -> Option<Stage> {
-    if width < 72 || height < 24 {
+    if width < 36 || height < 18 {
         return None;
     }
     let logo = chrome::header_rows(width, height);
-    let available = height - logo - 11 - if height >= 28 { 3 } else { 1 };
+    let available =
+        height - logo - 11 - 3 * u16::from(width < 72) - if height >= 28 { 5 } else { 1 };
     let rows = (available.min(36) * 2 / 5).min(14);
     Some(Stage {
         logo,
@@ -680,12 +839,12 @@ impl Scene {
 }
 #[test]
 fn pixel_lanes_fit() {
-    assert!(stage(71, 45).is_none());
-    assert!(stage(120, 23).is_none());
+    assert!(stage(35, 45).is_none());
+    assert!(stage(120, 17).is_none());
     for h in 24..100 {
         let l = stage(100, h).unwrap();
         assert!(l.rows >= 3 && l.tape >= 2);
-        assert!(l.tape_y() + l.tape <= h - if h >= 28 { 3 } else { 1 });
+        assert!(l.tape_y() + l.tape <= h - if h >= 28 { 5 } else { 1 });
         assert!(l.deck_y(0) + l.rows < l.deck_y(1));
     }
 }
@@ -695,3 +854,28 @@ const GESTURES: [Gesture; 4] = [
     Gesture::Bloom,
     Gesture::Ghost,
 ];
+
+fn steps(prep: Option<Prep>, rate: u32, cursor: f64) -> String {
+    let Some(p) = prep else {
+        return "No grid".into();
+    };
+    let elapsed = cursor - Prep::frame(p.anchor, rate) as f64;
+    if elapsed < 0. {
+        return "Intro".into();
+    }
+    let step = (elapsed * f64::from(p.bpm) / (15000. * f64::from(rate))).floor() as usize;
+    let mut line = format!("{:03}.{}", step / 16 + 1, step / 4 % 4 + 1);
+    for n in 0..16 {
+        if n % 4 == 0 {
+            line.push(' ');
+        }
+        line.push(if n == step % 16 {
+            '█'
+        } else if n / 4 == step % 16 / 4 {
+            '▄'
+        } else {
+            '▂'
+        });
+    }
+    line
+}

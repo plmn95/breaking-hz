@@ -9,6 +9,7 @@ pub(in crate::engine) struct ReplayMeters {
 
 pub(in crate::engine) struct History {
     audio: Vec<Stereo>,
+    positions: Vec<[u64; 2]>,
     meters: Vec<ReplayMeters>,
     valid_from: usize,
     seam: Option<(usize, usize)>,
@@ -18,12 +19,13 @@ pub(in crate::engine) struct History {
     bridge: Option<(Stereo, usize)>,
     bridge_on_release: bool,
     fade: usize,
-    last: Stereo,
+    pub(super) last: Stereo,
 }
 impl History {
     pub fn new(size: usize, rate: u32) -> Self {
         Self {
             audio: vec![[0.; 2]; size],
+            positions: vec![[0; 2]; size],
             meters: vec![ReplayMeters::default(); size.div_ceil(128)],
             valid_from: 0,
             seam: None,
@@ -58,6 +60,22 @@ impl History {
     pub fn active(&self) -> bool {
         self.remaining > 0
     }
+    pub(super) fn store_positions(&mut self, frame: usize, positions: [TrackPosition; 2]) {
+        self.positions[frame % self.audio.len()] = positions.map(TrackPosition::encode);
+    }
+    pub(in crate::engine) fn replay_positions(
+        &self,
+        frame: usize,
+        running: bool,
+    ) -> [TrackPosition; 2] {
+        self.positions[(frame - self.remaining) % self.audio.len()].map(|word| {
+            let mut pos = TrackPosition::decode(word);
+            pos.playing &= running;
+            pos.armed = false;
+            pos
+        })
+    }
+    #[cfg(test)]
     pub fn behind(&self) -> usize {
         self.remaining
     }
@@ -130,6 +148,15 @@ impl History {
     }
 }
 impl Dub {
+    pub(super) fn follow_armed_bar(&mut self) {
+        if let Some((at, len)) = self.history.seam {
+            let beat = ((at as f64 + self.live.phase_shift) / self.beat).round() as usize;
+            let adjusted = self.beat_frame(beat).max(self.frame + 1);
+            let start = adjusted.saturating_sub(len).max(self.history.valid_from);
+            self.history.seam = Some((adjusted, adjusted - start));
+        }
+    }
+
     pub fn loop_mix(&mut self) {
         if self.history.active() {
             self.history.release(false);
@@ -145,11 +172,11 @@ impl Dub {
             if next < 2 {
                 continue;
             }
-            let edge = |n: usize| (n as f64 * 4. * self.beat).round() as usize;
+            let edge = |n: usize| self.beat_frame(n * 4);
             let (start, end) = (edge(next - 2), edge(next));
             if start >= self.history.valid_from && end < self.end {
                 // Arming stops automation. Finish any tap that arrived just
-                // before L, including taps in the very same audio buffer.
+                // before T, including taps in the very same audio buffer.
                 let trades = self.blend.moves.map(|m| m.filter(|m| m.trade));
                 self.hold();
                 self.blend.moves = trades;
@@ -189,5 +216,10 @@ impl Dub {
             }
         }
         sample.map(|x| x * self.gate)
+    }
+}
+impl History {
+    pub(in crate::engine) fn armed(&self) -> bool {
+        self.seam.is_some()
     }
 }
