@@ -1,5 +1,8 @@
 use super::*;
-use crate::engine::{Gesture, Pace, dub::slice};
+use crate::engine::{
+    Gesture, Pace,
+    dub::{slice, trade_notice},
+};
 use Color::Rgb;
 
 const AMBER: Color = Rgb(255, 179, 65);
@@ -10,7 +13,8 @@ pub(super) const HELP: &[&str] = &[
     "D trades highs. F trades mids.",
     "Try D over A’s kick, F offbeat,",
     "then F again on the snare.",
-    "L loops it. Enter exits to Smart.",
+    "L arms the loop. Wait for Repeat,",
+    "then Enter queues Smart at wrap.",
     "Quiet band? Check trims or wait.",
     "X also controls trade echoes.",
     "Enter Smart finish within 8 bars.",
@@ -325,7 +329,7 @@ impl Scene {
             format!("{action} → {target} · Tip {reason} · {beats}b")
         };
         let keys = match mode {
-            1 => "L Cancel  H Hold  Enter Finish",
+            1 => "L Cancel  H Hold  Enter Finish now",
             2.. => "Locked · L Exit  Enter Finish  Esc",
             _ if repeated && pace == 2 => "Quick set  H Hold  L Loop",
             _ if repeated && pace > 0 => "Already set  K Quick  H Hold  L Loop",
@@ -345,13 +349,13 @@ impl Scene {
             };
             status.push(Span::raw(format!("   {choices}  3 Manual")));
         }
-        let notice = match data >> 56 {
-            1 if transport == "PAUSE" => "D/F paused · Space to play",
-            2 if finishing => "D/F locked · H to hold first",
-            3 => "A mids quiet · F skipped",
-            4 => "B mids quiet · F skipped",
-            5 => "A highs quiet · D skipped",
-            6 => "B highs quiet · D skipped",
+        let notice = match (data >> 56) as u8 {
+            trade_notice::PAUSED if transport == "PAUSE" => "D/F paused · Space to play",
+            trade_notice::FINISHING if finishing => "D/F locked · H to hold first",
+            trade_notice::A_MIDS => "A mids quiet · F skipped",
+            trade_notice::B_MIDS => "B mids quiet · F skipped",
+            trade_notice::A_HIGHS => "A highs quiet · D skipped",
+            trade_notice::B_HIGHS => "B highs quiet · D skipped",
             _ => "",
         };
         if !notice.is_empty() && mode < 2 && transport != "END" {
@@ -417,8 +421,7 @@ impl Scene {
         } else if data >> 54 & 1 != 0 {
             "Ghost unavailable · finish blend".into()
         } else if reply > 0 && self.shape() == 0 && stage == 0 {
-            let lead = ["A", "B"][usize::from((data >> 8 & 255) >= 50)];
-            format!("MID {lead}  Bar {reply}/4  H Hold")
+            format!("MID {}  Bar {reply}/4  H Hold", lead(8).content)
         } else if stage == 0 && self.shape() == 0 {
             "1 Catch a beat".into()
         } else {

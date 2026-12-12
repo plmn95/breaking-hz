@@ -170,9 +170,10 @@ least one beat after its cue. Both fade to a stop when either track ends.
 #### Trade highs and mids
 
 Press **Space**, then **D** to bring B’s hats over A’s kick. Tap **F** on
-an offbeat and **F** again on the snare. Press **L** to loop the exchange
-and **Enter** to release into Smart at the wrap. Or skip the loop and
-press **Enter** when you want to finish.
+an offbeat and **F** again on the snare. Press **L** and wait for
+**Repeat**. Now **Enter** queues a Smart finish at the next wrap.
+If you press **Enter** while **Armed**, the loop is canceled and Smart
+starts right away.
 
 Each tap trades the lead of one band over 20 ms, even mid-ramp. The
 letters beside the bands show who leads. On small screens the number
@@ -244,7 +245,7 @@ to stay live in Hold.
 
 During Repeat, you hear the captured stereo mix with trims, effects and
 mastering. The waveforms show each source at its replay position. The
-meters replay their recorded levels. A short ramp smooths each wrap.
+meters and band shares follow the recording. A short ramp smooths each wrap.
 Both live sources and the sampler wait at the seam. Steering, trims,
 master changes and sampler commands are locked. **Space** pauses replay.
 Press **L** to release at the next wrap or **Enter** to release and start
@@ -255,10 +256,12 @@ controls a single sampler reply during live playback.
 #### Blend manually
 
 Try **Space**, then **3**. The first bar of the blend brings in highs
-and some mids, then holds until you steer or finish. The cyan and pink bars show each deck’s share of the lows, mids and highs.
-Compact mode shows B’s percentages. Watch the named destination before pressing
-**3** again. Steering locks during the finish. After the handoff, **3** opens the return blend. Manual
-trims persist through handoffs. Leaving restores the mixer settings.
+and some mids, then holds until you steer or finish. The cyan and pink
+bars show each deck’s share of the lows, mids and highs. Compact mode
+shows the leading deck and its share of each band. An **=** means an
+even split. Watch the destination before pressing **3** again. Steering
+locks during the finish. After the handoff, **3** opens the return blend.
+Manual trims persist through handoffs. Leaving restores the mixer settings.
 
 On the second **3**, watch for **Smooth** or **Drop** and the destination.
 Both finishes take two bars. The loader measures bass and full-band power

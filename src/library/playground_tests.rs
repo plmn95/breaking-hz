@@ -75,7 +75,10 @@ impl Pair {
         self.lib.scene.update(&self.audio);
     }
     fn render(&mut self) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
+        self.render_size(36, 12)
+    }
+    fn render_size(&mut self, w: u16, h: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal
             .draw(|frame| {
                 self.lib.draw(
@@ -87,8 +90,8 @@ impl Pair {
             })
             .unwrap();
         let b = terminal.backend().buffer();
-        (0..12)
-            .map(|y| (0..36).map(|x| b[(x, y)].symbol()).collect())
+        (0..h)
+            .map(|y| (0..w).map(|x| b[(x, y)].symbol()).collect())
             .collect()
     }
     fn faders(&self) -> [u8; 2] {
@@ -487,4 +490,55 @@ fn compact_trade_keys_leads_and_refusals() {
     assert!(p.render()[5].contains("B highs quiet"));
     p.tap(Char('f'));
     assert!(p.render()[5].contains("B mids quiet"));
+}
+
+#[test]
+fn repeat_displays_the_recorded_band_leaders_in_both_layouts() {
+    let mut p = Pair::new();
+    p.lib.graphics = true;
+    p.lib.live_pixels = true;
+    p.lib.detail_classic = false;
+    p.tap(Char(' '));
+    p.advance(BEAT);
+    p.tap(Char('f'));
+    p.tap(Char('d'));
+    p.advance(2 * BEAT);
+    let first = p.render()[6].clone();
+    p.advance(BEAT);
+    p.tap(Char('f'));
+    p.tap(Char('d'));
+    p.advance(2 * BEAT);
+    let second = p.render()[6].clone();
+    assert_ne!(first, second);
+    p.tap(Char('l'));
+    p.advance(5 * BEAT);
+    assert!(p.render()[5].contains("Repeat"));
+    assert_eq!(p.render()[6], first);
+    assert!(
+        p.render_size(88, 30)
+            .iter()
+            .any(|row| row.contains("F MID B") && row.contains("D HIGH B"))
+    );
+    p.tap(Char(' '));
+    p.advance(BEAT);
+    assert_eq!(p.render()[6], first);
+    p.tap(Char(' '));
+    p.advance(3 * BEAT);
+    assert_eq!(p.render()[6], second);
+    p.tap(Char('l'));
+    p.advance(3 * BEAT);
+    assert!(p.render()[5].contains("Hold"));
+    assert_eq!(p.render()[6], second);
+}
+
+#[test]
+fn journey_and_trade_labels_agree_when_mids_are_even() {
+    let mut p = Pair::new();
+    p.tap(Char(' '));
+    p.audio.panel.data.store(50 << 8, Release);
+    p.audio.panel.timeline.store(1 << 56, Release);
+    p.lib.scene.update(&p.audio);
+    let rows = p.render();
+    assert!(rows[6].contains("F Mid = 50%"), "{}", rows[6]);
+    assert!(rows[7].contains("MID ="), "{}", rows[7]);
 }

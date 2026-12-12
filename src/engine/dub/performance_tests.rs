@@ -943,13 +943,9 @@ fn trade_loop_replays_the_exchange_and_releases_to_smart() {
     assert!(e.dub.as_ref().unwrap().history.active());
     e.command(Command::TradeMids);
     e.command(Command::Transition(Pace::Smart));
-    let mut frame = 0;
-    e.render_stereo(2 * BAR, |s| {
-        if frame >= 64 {
-            assert_eq!(s, live[frame], "first difference at frame {frame}");
-        }
-        frame += 1;
-    });
+    let mut replay = Vec::new();
+    e.render_stereo(2 * BAR, |s| replay.push(s));
+    assert_stereo(&replay[64..], &live[64..], 64, "trade loop");
     let d = e.dub.as_ref().unwrap();
     assert_eq!(d.frame, 2 * BAR);
     assert!(d.plan.is_some_and(|p| p.pace == Pace::Smart));

@@ -345,7 +345,7 @@ impl Engine {
         if let Some(d) = &self.dub {
             let mut status = d.status;
             if d.running && d.history.active() {
-                let levels = d.history.meters(d.frame).1;
+                let levels = d.history.meters(d.frame).levels;
                 for i in 0..2 {
                     status[i].level = levels[i];
                 }

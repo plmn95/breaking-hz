@@ -95,6 +95,10 @@ struct Blend {
     high: f32,
 }
 impl Blend {
+    fn percentages(&self) -> [u8; 3] {
+        self.bands.map(|v| (100. * v).round() as u8)
+    }
+
     fn schedule(&mut self, band: usize, start: usize, duration: usize, to: f32) -> &mut Move {
         self.moves[band].insert(Move {
             trade: false,
@@ -137,6 +141,16 @@ impl Blend {
         self.bass_b = self.bands[0] >= 0.5;
     }
 }
+// Shared by the audio and terminal sides of the packed panel word.
+pub(crate) mod trade_notice {
+    pub const PAUSED: u8 = 1;
+    pub const FINISHING: u8 = 2;
+    pub const A_MIDS: u8 = 3;
+    pub const B_MIDS: u8 = 4;
+    pub const A_HIGHS: u8 = 5;
+    pub const B_HIGHS: u8 = 6;
+}
+
 struct TradeSend {
     start: usize,
     deck: usize,
@@ -587,7 +601,11 @@ impl Dub {
             return;
         }
         if !self.running || self.blend.finish {
-            self.trade_notice.0 = if !self.running { 1 } else { 2 };
+            self.trade_notice.0 = if !self.running {
+                trade_notice::PAUSED
+            } else {
+                trade_notice::FINISHING
+            };
             return;
         }
 
@@ -604,7 +622,11 @@ impl Dub {
             *level *= self.trims[2 * i] as f32 * 0.01;
         }
         if rms[to] < 0.0005_f32.max(rms[from] * 0.06) {
-            self.trade_notice.0 = 3 + ((band - 1) * 2 + to) as u8;
+            self.trade_notice.0 = if band == 1 {
+                [trade_notice::A_MIDS, trade_notice::B_MIDS][to]
+            } else {
+                [trade_notice::A_HIGHS, trade_notice::B_HIGHS][to]
+            };
             return;
         }
         if !b.open {
@@ -707,7 +729,15 @@ impl Dub {
     pub fn publish(&self, out: &crate::Panel) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let b = &self.blend;
-        let bands = b.bands.map(|v| (100. * v).round() as u64);
+        // The live blend is parked at the seam. Even while paused, show the
+        // trade positions recorded with the current slice of the loop.
+        let replay = self
+            .history
+            .active()
+            .then(|| self.history.meters(self.frame));
+        let bands = replay
+            .map_or_else(|| b.percentages(), |m| m.bands)
+            .map(u64::from);
         let phase = self.launch.map_or(65535, |start| {
             ((self.phase(start) / 4.).min(1.) * 65534.) as u64
         });
@@ -743,10 +773,8 @@ impl Dub {
         }
         out.timeline.store(self.timeline(), Release);
         out.meters.store(
-            if self.running && self.history.active() {
-                self.history.meters(self.frame).0
-            } else if self.running {
-                self.master.snapshot()
+            if self.running {
+                replay.map_or_else(|| self.master.snapshot(), |m| m.master)
             } else {
                 0
             },
@@ -1056,9 +1084,14 @@ impl Dub {
             mix[c] = bed[c] + fx;
         }
         let result = self.master.process(mix, dry_power);
-        let result = self
-            .history
-            .record(self.frame, result, self.gate, &self.master, &self.status);
+        let result = self.history.record(
+            self.frame,
+            result,
+            self.gate,
+            &self.master,
+            &self.status,
+            &self.blend,
+        );
         self.frame += 1;
         if self.frame >= self.end {
             self.running = false;

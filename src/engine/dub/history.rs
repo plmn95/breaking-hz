@@ -1,8 +1,15 @@
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+pub(in crate::engine) struct ReplayMeters {
+    pub master: u64,
+    pub levels: [u8; 2],
+    pub bands: [u8; 3],
+}
+
 pub(in crate::engine) struct History {
     audio: Vec<Stereo>,
-    meters: Vec<(u64, [u8; 2])>,
+    meters: Vec<ReplayMeters>,
     valid_from: usize,
     seam: Option<(usize, usize)>,
     remaining: usize,
@@ -17,7 +24,7 @@ impl History {
     pub fn new(size: usize, rate: u32) -> Self {
         Self {
             audio: vec![[0.; 2]; size],
-            meters: vec![(0, [0; 2]); size.div_ceil(128)],
+            meters: vec![ReplayMeters::default(); size.div_ceil(128)],
             valid_from: 0,
             seam: None,
             remaining: 0,
@@ -96,12 +103,17 @@ impl History {
         gate: f32,
         master: &master::Master,
         status: &[ChannelStatus; 2],
+        blend: &Blend,
     ) -> Stereo {
         let sample = self.smooth(sample).map(|x| x * gate);
         let i = frame % self.audio.len();
         self.audio[i] = sample;
-        if i.is_multiple_of(128) {
-            self.meters[i / 128] = (master.snapshot(), status.map(|ch| ch.level));
+        if i.is_multiple_of(128) || frame == self.valid_from {
+            self.meters[i / 128] = ReplayMeters {
+                master: master.snapshot(),
+                levels: status.map(|ch| ch.level),
+                bands: blend.percentages(),
+            };
         }
         if let Some((at, len)) = self.seam
             && frame + 1 == at
@@ -113,7 +125,7 @@ impl History {
         }
         sample
     }
-    pub fn meters(&self, frame: usize) -> (u64, [u8; 2]) {
+    pub fn meters(&self, frame: usize) -> ReplayMeters {
         self.meters[((frame - self.remaining) % self.audio.len()) / 128]
     }
 }
