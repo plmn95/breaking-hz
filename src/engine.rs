@@ -71,6 +71,7 @@ impl RollSlice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     DubToggle,
+    SmartMaster,
     Playground,
     Throw(Gesture),
     Keep,
@@ -327,6 +328,8 @@ impl Engine {
     pub(crate) fn publish(&self, p: &crate::Panel) {
         if let Some(d) = &self.dub {
             d.publish(p);
+        } else {
+            p.meters.store(0, std::sync::atomic::Ordering::Release);
         }
     }
     pub(crate) fn dub_info(&self) -> u64 {
@@ -358,10 +361,24 @@ impl Engine {
         self.load_prepared(deck, samples, None)
     }
 
+    /// Synchronous preparation for offline callers. The stream receives analyzed buffers.
     pub fn load_prepared(
         &mut self,
         deck: Deck,
         samples: &mut Vec<Stereo>,
+        grid: Option<PreparedGrid>,
+    ) -> bool {
+        let mut audio =
+            crate::analysis::Analyzed::new(std::mem::take(samples), self.grid.sample_rate);
+        let accepted = self.load_analyzed(deck, &mut audio, grid);
+        *samples = audio.samples;
+        accepted
+    }
+
+    pub(crate) fn load_analyzed(
+        &mut self,
+        deck: Deck,
+        audio: &mut crate::analysis::Analyzed,
         grid: Option<PreparedGrid>,
     ) -> bool {
         let Some(local) = &mut self.local else {
@@ -373,7 +390,7 @@ impl Engine {
         let position = positions[index];
         if self.dub.is_some()
             || self.stop_left.is_some()
-            || samples.is_empty()
+            || audio.samples.is_empty()
             || position.armed
             || positions[1 - index].armed
             || (position.playing && (channel.gain > 0.0 || channel.fader > 0))
@@ -386,7 +403,7 @@ impl Engine {
         {
             return false;
         }
-        let fader = local.replace(deck, samples);
+        let fader = local.replace(deck, audio);
         *channel = Channel::new(fader);
         if let Some(grid) = grid {
             local.grid(deck, grid);
@@ -433,7 +450,7 @@ impl Engine {
                 match tr.start_pair(self.grid.sample_rate) {
                     Ok((tempo, end)) => {
                         let mut d = self.spare.take().unwrap();
-                        d.begin(tempo, end);
+                        d.begin(tempo, end, tr.levels());
                         self.dub = Some(d);
                     }
                     Err(reason) => tr.notice = Some(reason),
@@ -459,7 +476,8 @@ impl Engine {
                 Command::Throw(kind) => d.trigger(kind),
                 Command::Keep => d.keep(),
                 Command::Clear => d.clear(),
-                Command::Blend => d.blend(),
+                Command::SmartMaster => d.toggle_master(),
+                Command::Blend => d.finish_or_open(self.local.as_ref().unwrap()),
                 Command::Steer(b) => d.steer(b),
                 Command::Highs(b) => d.highs(b),
                 Command::SwapBass => d.swap(),

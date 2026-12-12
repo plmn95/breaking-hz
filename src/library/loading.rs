@@ -265,7 +265,7 @@ pub(super) fn prepare(
             record,
             read_notice,
         },
-        samples,
+        audio: crate::analysis::Analyzed::new(samples, rate),
     }))
 }
 

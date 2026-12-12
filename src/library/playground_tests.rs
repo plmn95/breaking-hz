@@ -40,8 +40,8 @@ impl Pair {
                 cue: Some([2.125, 2.525][i]),
             };
             item.view.prep = Some(prep);
-            let grid = prep.engine(8000, item.samples.len()).unwrap();
-            assert!(engine.load_prepared(deck, &mut item.samples, Some(grid)));
+            let grid = prep.engine(8000, item.audio.samples.len()).unwrap();
+            assert!(engine.load_analyzed(deck, &mut item.audio, Some(grid)));
             lib.tracks[i] = Some(item.view);
         }
         let mut pair = Self {
@@ -126,6 +126,7 @@ fn paired_keys_and_compact_scene() {
     p.advance(BEAT);
     p.tap(Char('2'));
     p.tap(Char('3'));
+    assert!(p.render()[5].contains("Smooth → B"));
     p.advance(BEAT * 12);
     assert_eq!(p.faders(), [0, 100]);
     let lines = p.render();
@@ -307,7 +308,7 @@ fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
     pair.lib.graphics = true;
     pair.lib.live_pixels = true;
     pair.lib.detail_classic = false;
-    for (w, h) in [(72, 24), (88, 30), (210, 58), (36, 12)] {
+    for (w, h) in [(72, 24), (88, 30), (210, 58), (36, 12), (36, 28), (72, 24)] {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|frame| {
             pair.lib.draw(
@@ -323,6 +324,15 @@ fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
             .collect();
         assert!(rows.iter().any(|r| r.contains("Scatter")));
+        let bottom = rows.last().unwrap();
+        assert!(
+            bottom.contains("M -0.0dB") && bottom.contains('▮'),
+            "{w}x{h} {bottom}"
+        );
+        if w >= 72 {
+            assert!(bottom.contains("HIGH"));
+            assert!(rows.iter().rev().take(3).any(|line| line.contains("A LOW")));
+        }
         if let Some(stage) = scene::stage(w, h) {
             assert!(pair.lib.show_live_pixels(w, h));
             for i in 0..2 {
@@ -354,4 +364,19 @@ fn ghost_can_remember_audio_below_one_display_step() {
     p.engine
         .render_stereo(BEAT * 2, |s| peak = peak.max(s[1].abs()));
     assert!(peak > 1e-6, "quiet Ghost peak {peak}");
+}
+
+#[test]
+fn master_key_and_keep_queue_in_compact_mode() {
+    let mut p = Pair::new();
+    p.tap(Char('m'));
+    assert!(p.render()[11].contains("M BYPASS"));
+    p.tap(Char('M'));
+    assert!(p.render()[11].contains("M -0.0dB"));
+    p.tap(Char(' '));
+    p.tap(Char('5'));
+    p.tap(Char('2'));
+    assert!(p.render()[7].contains("Keep queued"));
+    p.advance(BEAT);
+    assert!(p.render()[7].contains("Kept"));
 }

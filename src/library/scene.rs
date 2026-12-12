@@ -13,7 +13,8 @@ pub(super) const HELP: &[&str] = &[
     "7 Ghost recalls the outgoing deck",
     "after a completed handoff.",
     "Repeat a gesture for a variation.",
-    "2 Keep on next bar, again release.",
+    "2 locks the reply now. Repeat to",
+    "release. Late Keep on next beat.",
     "Keep works up to two bars late.",
     "Esc clears FX and freezes bands.",
     "3 Blend on next bar, then hold.",
@@ -21,12 +22,18 @@ pub(super) const HELP: &[&str] = &[
     "↑ ↓ move highs toward B / A.",
     "4 swaps bass on the next bar.",
     "3 Finish over two bars.",
+    "Drop repeats before a bass lift.",
+    "Manual FX favor Smooth.",
+    "M toggles Smart Master leveling.",
+    "Center dB shows overlap reduction.",
+    "L/M/H show audible band levels.",
     "Q/W U/I trim volume A / B.",
     "E/R O/P trim low EQ A / B.",
 ];
 pub(super) fn command(key: KeyCode) -> Option<Command> {
     use KeyCode::*;
     Some(match key {
+        Char('m' | 'M') => Command::SmartMaster,
         Char(' ') => Command::DubToggle,
         Char('1') => Command::Throw(Gesture::Tape),
         Char('2') => Command::Keep,
@@ -46,6 +53,7 @@ pub(super) struct Scene {
     pub state: u64,
     pub waiting: bool,
     data: u64,
+    meters: [u8; 8],
     revision: u32,
     peaks: [u8; 512],
 }
@@ -55,6 +63,7 @@ impl Default for Scene {
             state: 0,
             waiting: false,
             data: 0,
+            meters: [0; 8],
             revision: 0,
             peaks: [0; 512],
         }
@@ -70,10 +79,12 @@ impl Scene {
         }
         self.state = audio.dub.load(Acquire);
         if self.state == 0 {
+            self.meters = [0; 8];
             return;
         }
         let source = &audio.panel;
         self.data = source.data.load(Acquire);
+        self.meters = source.meters.load(Acquire).to_le_bytes();
         let revision = source.revision.load(Acquire);
         if self.revision != revision {
             for (dst, word) in self
@@ -122,6 +133,7 @@ impl Scene {
     ) {
         let area = frame.area();
         let layout = playground_layout(library, area.width, area.height);
+        let meter_rows = if area.height >= 28 { 3 } else { 1 };
         let state = self.state;
         let data = self.data;
         let transport = if state >> 39 & 1 != 0 {
@@ -182,7 +194,7 @@ impl Scene {
                 && let Some(spectrum) = &track.spectrum
             {
                 view.palette = [Palette::DeckA, Palette::DeckB][i];
-                let rows = ((area.height - 15) / 2).min(12);
+                let rows = ((area.height - 14 - meter_rows) / 2).min(12);
                 lines.extend(spectrum.text(&view, area.width.into(), rows.into()));
             } else {
                 let [wave, markers] = track.wave.detail(
@@ -220,7 +232,11 @@ impl Scene {
         }
         let dest = usize::from(data >> 26 & 1 != 0);
         let action = if data >> 25 & 1 != 0 {
-            "Finishing"
+            if data >> 30 & 1 != 0 {
+                "Drop"
+            } else {
+                "Smooth"
+            }
         } else if data >> 24 & 1 != 0 {
             "Hold 3 Finish"
         } else {
@@ -287,16 +303,9 @@ impl Scene {
         };
         lines.push(Line::styled(label, Style::new().fg(AMBER).bold()));
         if let Some(l) = layout {
-            lines.push(Line::from(
-                "1 Tape   5 Scatter   6 Bloom   7 Ghost   Esc Clear",
-            ));
             lines.push(Line::from(format!(
-                "←→ Mids + target   ↑↓ Highs    Ghost {}    FX {:3}",
-                if data >> 55 & 1 != 0 {
-                    "ready"
-                } else {
-                    "standby"
-                },
+                "1 Tape  5 Scatter  6 Bloom  7 Ghost{}  Esc Clear  ←→ Mids  ↑↓ Highs FX{:3}",
+                if data >> 55 & 1 != 0 { "✓" } else { "·" },
                 state >> 56
             )));
             debug_assert_eq!(lines.len(), usize::from(l.tape_y()));
@@ -321,12 +330,12 @@ impl Scene {
                     ratatui::layout::Rect::new(0, l.tape_y() + l.tape / 2, area.width, 1),
                 );
             }
+            self.draw_meters(frame, meter_rows);
             return;
         }
         lines.push(self.scope(area.width, kind));
         lines.push(Line::from("1 Tape  5 Scatter  6 Bloom  7 Ghost"));
-        lines.push(Line::from("←→ Mids + target  ↑↓ Highs"));
-        lines.push(Line::from("Esc Clear   ? Help   Ctrl+C Quit"));
+        lines.push(Line::from("←→ Mids  ↑↓ Highs  Esc Clear  ^C"));
         if area.height >= 17 {
             lines.push(Line::from(format!(
                 "{} BPM   Ghost {}",
@@ -352,7 +361,80 @@ impl Scene {
             Paragraph::new(lines).style(Style::new().bg(Rgb(8, 12, 21)).fg(Rgb(219, 232, 255))),
             area,
         );
+        self.draw_meters(frame, meter_rows);
     }
+
+    fn draw_meters(&self, frame: &mut Frame, rows: u16) {
+        use ratatui::layout::Rect;
+        let area = frame.area();
+        let wide = area.width >= 72;
+        let side = (area.width - if wide { 20 } else { 14 }) / 2;
+        let center = area.width - 2 * side;
+        let enabled = self.data >> 29 & 1 != 0;
+        let label = if enabled {
+            format!("M -{:.1}dB", self.meters[7] as f32 / 10.)
+        } else {
+            "M BYPASS".into()
+        };
+        for row in 0..rows {
+            let y = area.height - rows + row;
+            for (i, color) in DECK.into_iter().enumerate() {
+                let mut spans = vec![Span::styled(["A", "B"][i], color)];
+                let names = if wide || rows == 3 {
+                    [" LOW", " MID", " HIGH"]
+                } else {
+                    ["L", "M", "H"]
+                };
+                let n = if rows == 3 {
+                    side - 6
+                } else if wide {
+                    (side - 14) / 3
+                } else {
+                    (side - 4) / 3
+                };
+                for (j, name) in names.into_iter().enumerate() {
+                    if rows == 1 || j == usize::from(row) {
+                        spans.push(Span::styled(name, color));
+                        segments(&mut spans, self.meters[3 * i + j], n, color);
+                    }
+                }
+                let line = Line::from(spans);
+                let x = if i == 0 { 0 } else { area.width - side };
+                frame.render_widget(
+                    if i == 0 { line } else { line.right_aligned() },
+                    Rect::new(x, y, side, 1),
+                );
+            }
+            let mut middle = Vec::new();
+            if rows == 3 && row == 0 {
+                middle.push(Span::raw("Smart Master"));
+            } else {
+                if row == 0 || row == 2 {
+                    middle.push(Span::raw(label.clone()));
+                }
+                if row != 2 {
+                    middle.push(Span::raw(" "));
+                    segments(
+                        &mut middle,
+                        self.meters[6],
+                        if rows == 3 { center - 2 } else { center - 10 },
+                        Color::White,
+                    );
+                }
+            }
+            frame.render_widget(Line::from(middle).centered(), Rect::new(side, y, center, 1));
+        }
+    }
+}
+
+fn segments(spans: &mut Vec<Span<'static>>, value: u8, n: u16, color: Color) {
+    let count = if value < 5 {
+        0
+    } else {
+        (usize::from(value) * usize::from(n)).div_ceil(255)
+    };
+    spans.push(Span::styled("▮".repeat(count), color));
+    spans.push(Span::styled("▮".repeat(usize::from(n) - count), DIM));
 }
 
 const BG: Color = Rgb(8, 12, 21);
@@ -369,7 +451,7 @@ impl Stage {
         self.logo + 2 + i * (3 + self.rows)
     }
     fn tape_y(self) -> u16 {
-        self.logo + 12 + 2 * self.rows
+        self.logo + 11 + 2 * self.rows
     }
 }
 pub(super) fn stage(width: u16, height: u16) -> Option<Stage> {
@@ -383,7 +465,7 @@ pub(super) fn stage(width: u16, height: u16) -> Option<Stage> {
     } else {
         4
     };
-    let available = height - logo - 12;
+    let available = height - logo - 11 - if height >= 28 { 3 } else { 1 };
     let rows = (available.min(36) * 2 / 5).min(14);
     Some(Stage {
         logo,
@@ -443,7 +525,7 @@ fn pixel_lanes_fit() {
     for h in 24..100 {
         let l = stage(100, h).unwrap();
         assert!(l.rows >= 3 && l.tape >= 2);
-        assert!(l.tape_y() + l.tape <= h);
+        assert!(l.tape_y() + l.tape <= h - if h >= 28 { 3 } else { 1 });
         assert!(l.deck_y(0) + l.rows < l.deck_y(1));
     }
 }

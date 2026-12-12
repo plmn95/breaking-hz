@@ -344,6 +344,7 @@ impl PrepFade {
 
 #[derive(Default)]
 struct Track {
+    profile: crate::analysis::Profile,
     samples: Vec<Stereo>,
     // Source frames in units of 1/native BPM (milli-BPM). Each output
     // frame advances by effective milli-BPM, with no fractional truncation.
@@ -646,14 +647,15 @@ impl Transport {
         })
     }
 
-    pub(crate) fn replace(&mut self, deck: Deck, samples: &mut Vec<Stereo>) -> u8 {
+    pub(crate) fn replace(&mut self, deck: Deck, audio: &mut crate::analysis::Analyzed) -> u8 {
         let fader = if self.tracks.iter().all(|track| track.samples.is_empty()) {
             100
         } else {
             0
         };
         let track = &mut self.tracks[deck as usize];
-        std::mem::swap(&mut track.samples, samples);
+        std::mem::swap(&mut track.samples, &mut audio.samples);
+        std::mem::swap(&mut track.profile, &mut audio.profile);
         track.cursor = 0;
         track.playing = false;
         track.downbeat = 0;
@@ -937,6 +939,15 @@ impl Transport {
 }
 
 impl Transport {
+    pub(crate) fn levels(&self) -> [f32; 2] {
+        self.tracks.each_ref().map(|t| t.profile.level)
+    }
+    pub(crate) fn incoming_drop(&self, target_b: bool, ahead: usize, rate: u32) -> bool {
+        let t = &self.tracks[usize::from(target_b)];
+        let native = t.denominator() as f64;
+        let frame = (t.cursor as f64 + ahead as f64 * t.step() as f64) / native;
+        t.profile.drop_at(frame, rate as f64 * 60000. / native)
+    }
     pub(crate) fn start_pair(&mut self, rate: u32) -> Result<(u32, usize), TransportNotice> {
         use TransportNotice::*;
         if self.tracks.iter().any(|t| t.samples.is_empty()) {

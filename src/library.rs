@@ -104,7 +104,7 @@ struct TrackView {
 
 struct Prepared {
     view: TrackView,
-    samples: Vec<Stereo>,
+    audio: crate::analysis::Analyzed,
 }
 
 enum LoadStage {
@@ -1245,7 +1245,7 @@ impl Library {
                         .view
                         .prep
                         .and_then(|prep| prep.engine(rate, prepared.view.length));
-                    if loads.push((load.deck, prepared.samples, grid)).is_ok() {
+                    if loads.push((load.deck, prepared.audio, grid)).is_ok() {
                         load.stage = LoadStage::Installing(Box::new(prepared.view));
                         self.loading = Some(load);
                         return;
@@ -2238,9 +2238,9 @@ mod tests {
         }
         loop {
             lib.poll_load(8000, &mut loads, &mut results);
-            if let Ok((deck, samples, _)) = requests.pop() {
+            if let Ok((deck, audio, _)) = requests.pop() {
                 assert!(deck == Deck::B);
-                assert_eq!(samples.len(), 8000);
+                assert_eq!(audio.samples.len(), 8000);
                 break;
             }
             assert!(Instant::now() < deadline);
@@ -2308,7 +2308,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         };
-        let accepted = engine.load_prepared(deck, &mut samples, grid);
+        let accepted = engine.load_analyzed(deck, &mut samples, grid);
         assert!(
             replies
                 .push(LoadResult {
@@ -2925,7 +2925,7 @@ mod tests {
         });
         assert!(engine.load(Deck::A, &mut outgoing));
         engine.command(Command::Play(Deck::A));
-        let accepted = engine.load_prepared(deck, &mut buffer, prep);
+        let accepted = engine.load_analyzed(deck, &mut buffer, prep);
         assert!(!accepted);
         key(&mut library, &mut commands, KeyCode::Char('?'));
         assert!(library.help_scroll.is_some());
@@ -2952,8 +2952,8 @@ mod tests {
         key(&mut library, &mut commands, KeyCode::Char('2'));
         let (deck, mut buffer, prep) = await_request(&mut library, &mut loads, &mut results);
         assert!(deck == Deck::B);
-        assert_eq!(buffer, [[0.25, -0.25]; 2]);
-        assert!(engine.load_prepared(deck, &mut buffer, prep));
+        assert_eq!(buffer.samples, [[0.25, -0.25]; 2]);
+        assert!(engine.load_analyzed(deck, &mut buffer, prep));
         assert_eq!(engine.channel_status()[1].fader, 0);
         assert_eq!(engine.track_positions()[1].encode(), 0);
         let positions = engine.track_positions();
@@ -2963,7 +2963,7 @@ mod tests {
                     accepted: true,
                     armed: false,
                     drives_launch: false,
-                    buffer: Vec::new()
+                    buffer
                 })
                 .is_ok()
         );
