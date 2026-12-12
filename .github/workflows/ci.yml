@@ -33,3 +33,4 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked
       - run: cargo test --locked
+      - run: cargo test --locked --all-targets

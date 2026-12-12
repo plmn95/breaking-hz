@@ -1,0 +1,302 @@
+use super::tests::wav_header;
+use super::*;
+use crate::engine::{Engine, Grid};
+use crate::local::PreparedGrid;
+use KeyCode::Char;
+use ratatui::{Terminal, backend::TestBackend};
+use rtrb::RingBuffer;
+
+const BEAT: usize = 4000;
+struct Pair {
+    lib: Library,
+    engine: Engine,
+    audio: AudioState,
+}
+impl Pair {
+    fn new() -> Self {
+        Self::with_b(14000.)
+    }
+    fn with_b(b: f32) -> Self {
+        let mut engine = Engine::local(Grid::new(8000));
+        let mut lib = Library::new(None);
+        lib.focus = Focus::Playback;
+        // Put A and B on opposite stereo channels to expose any muted leakage.
+        for (i, deck) in [Deck::A, Deck::B].into_iter().enumerate() {
+            let frames = 400000;
+            let mut wav = wav_header(frames * 4);
+            for n in 0..frames {
+                let mut sample = [0i16; 2];
+                sample[i] = ((n as f32 * 0.43).sin() * [14000., b][i]) as i16;
+                for x in sample {
+                    wav.extend(x.to_le_bytes());
+                }
+            }
+            let mut item =
+                loading::prepare(wav, format!("Deck {i}.wav"), None, 8000, &mpsc::channel().0)
+                    .unwrap();
+            let prep = Prep {
+                bpm: [120000, 100000][i],
+                anchor: 0.125,
+                cue: Some([2.125, 2.525][i]),
+            };
+            item.view.prep = Some(prep);
+            let grid = prep.engine(8000, item.samples.len()).unwrap();
+            assert!(engine.load_prepared(deck, &mut item.samples, Some(grid)));
+            lib.tracks[i] = Some(item.view);
+        }
+        let mut pair = Self {
+            lib,
+            engine,
+            audio: AudioState::default(),
+        };
+        pair.tap(Char('t'));
+        pair
+    }
+    fn tap(&mut self, code: KeyCode) {
+        let (mut tx, mut rx) = RingBuffer::new(8);
+        assert!(
+            !self
+                .lib
+                .key(KeyEvent::new(code, KeyModifiers::NONE), 8000, &mut tx)
+        );
+        while let Ok(command) = rx.pop() {
+            self.engine.command(command);
+            if command == Command::Playground {
+                self.audio.playground_reply.store(true, Release);
+            }
+        }
+        self.advance(1);
+    }
+    fn advance(&mut self, n: usize) {
+        self.engine
+            .render_stereo(n, |s| assert!(s.iter().all(|v| v.abs() < 1.)));
+        self.engine.publish(&self.audio.panel);
+        self.audio.dub.store(self.engine.dub_info(), Release);
+        self.lib.scene.update(&self.audio);
+    }
+    fn render(&mut self) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                self.lib.draw(
+                    frame,
+                    8000,
+                    self.engine.track_positions(),
+                    self.engine.channel_status(),
+                )
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        (0..12)
+            .map(|y| (0..36).map(|x| b[(x, y)].symbol()).collect())
+            .collect()
+    }
+    fn faders(&self) -> [u8; 2] {
+        self.engine.channel_status().map(|ch| ch.fader)
+    }
+}
+use std::sync::atomic::Ordering::Release;
+
+#[test]
+fn paired_keys_and_compact_scene() {
+    let mut p = Pair::new();
+    let decks = p.engine.track_positions();
+    assert_eq!(decks.map(|d| d.cursor), [17000, 20200]);
+    assert!(decks.iter().all(|d| !d.playing && d.bpm_milli == 120000));
+    assert_eq!(p.faders(), [100, 0]);
+    p.tap(Char('7'));
+    assert!(p.render()[7].contains("Ghost unavailable"));
+    p.tap(Char('?'));
+    p.tap(Char('3'));
+    assert!(p.render()[0].contains("Help"));
+    p.tap(KeyCode::Esc);
+    p.tap(Char(' '));
+    p.tap(Char('3'));
+    p.advance(BEAT * 9);
+    let held = p.faders();
+    assert!(held.iter().all(|&x| x > 0 && x < 100));
+    p.tap(KeyCode::Left);
+    assert!(p.render()[5].contains("Finish → A"));
+    p.tap(KeyCode::Right);
+    p.tap(KeyCode::Down);
+    p.tap(Char('4'));
+    p.advance(BEAT * 5);
+    assert_eq!(p.engine.channel_status().map(|ch| ch.bass_eq), [0, 100]);
+    p.tap(Char('1'));
+    p.advance(BEAT);
+    p.tap(Char('2'));
+    p.tap(Char('3'));
+    p.advance(BEAT * 12);
+    assert_eq!(p.faders(), [0, 100]);
+    let lines = p.render();
+    assert!(lines[0].contains("PLAYGROUND"));
+    assert!(lines[7].contains("Tape") && lines[7].contains("Kept"));
+    assert!(
+        lines[8].contains(['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']) && lines[8].contains('·'),
+        "{}",
+        lines[8]
+    );
+    assert!(lines[9].contains("7 Ghost"));
+    // A is now silent, but the hybrid still contains A.
+    let mut peak = 0f32;
+    p.engine
+        .render_stereo(BEAT * 4, |s| peak = peak.max(s[0].abs()));
+    assert!(peak > 0.02);
+    p.tap(Char('7'));
+    p.advance(BEAT * 2);
+    assert!(p.render()[7].contains("Ghost") && p.render()[7].contains("Answer"));
+    p.tap(Char('2'));
+    p.advance(BEAT * 5);
+    assert!(p.render()[7].contains("Kept"));
+    p.tap(KeyCode::Esc);
+    p.advance(200);
+    p.engine.render_stereo(BEAT, |s| assert_eq!(s[0], 0.));
+    p.tap(Char('3'));
+    p.advance(BEAT * 9);
+    p.tap(Char('3'));
+    p.advance(BEAT * 12);
+    assert_eq!(p.faders(), [100, 0]);
+    p.tap(Char('7'));
+    p.advance(BEAT);
+    let mut ghost = 0f32;
+    p.engine
+        .render_stereo(BEAT * 4, |s| ghost = ghost.max(s[1].abs()));
+    assert!(ghost > 0.01);
+    p.tap(Char(' '));
+    p.advance(200);
+    p.engine.render_stereo(100, |s| assert_eq!(s, [0.; 2]));
+    p.tap(Char('t'));
+    assert!(!p.lib.scene.active());
+    assert_eq!(p.engine.track_positions().map(|d| d.cursor), [1000; 2]);
+    p.tap(Char('t'));
+    p.tap(Char('7'));
+    assert!(p.render()[7].contains("unavailable"));
+}
+
+#[test]
+fn gestures_vary_keep_late_and_clear_to_dry() {
+    let run = |key| {
+        let mut p = Pair::new();
+        p.tap(Char(' '));
+        p.advance(500);
+        p.tap(Char(key));
+        p.advance(BEAT);
+        let first = p.engine.dub_info() >> 22 & 3;
+        p.tap(Char(key));
+        p.advance(BEAT);
+        let variation = p.engine.dub_info() >> 22 & 3;
+        if key != 'x' {
+            assert_ne!(variation, first);
+        }
+        let mut out = Vec::new();
+        p.engine.render_stereo(11 * BEAT, |s| {
+            out.push(s[0]);
+        });
+        p.tap(Char('2'));
+        p.advance(4 * BEAT);
+        if key != 'x' {
+            assert!(p.render()[7].contains("Kept"));
+            assert_eq!(p.engine.dub_info() >> 22 & 3, variation);
+        }
+        p.tap(Char('2'));
+        p.advance(500);
+        p.tap(KeyCode::Esc);
+        p.advance(200);
+        p.engine.render_stereo(BEAT * 5, |s| out.push(s[0]));
+        out
+    };
+    let dry = run('x');
+    let mut previous = &dry;
+    let wet = ['1', '5', '6'].map(run);
+    for audio in &wet {
+        let delta = |other: &Vec<f32>| {
+            audio
+                .iter()
+                .zip(other)
+                .take(4 * BEAT)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max)
+        };
+        assert!(delta(previous) > 0.01 && delta(&dry) > 0.01);
+        assert!(
+            audio[11 * BEAT..] == dry[11 * BEAT..],
+            "old tail after clear"
+        );
+        previous = audio;
+    }
+}
+
+#[test]
+fn pair_refusals_and_shorter_end() {
+    let mut e = Engine::local(Grid::new(8000));
+    let refuse = |e: &mut Engine, reason: TransportNotice| {
+        e.command(Command::Playground);
+        assert_eq!(e.dub_info(), 0);
+        assert_eq!(e.take_transport_notice().unwrap() as u64, reason as u64);
+    };
+    refuse(&mut e, TransportNotice::PairMissing);
+    for d in [Deck::A, Deck::B] {
+        assert!(e.load(d, &mut vec![[0.2; 2]; 8000]));
+    }
+    refuse(&mut e, TransportNotice::PairGrid);
+    e.command(Command::SetGrid(Deck::A, 120000, 0));
+    e.command(Command::Prepare(
+        Deck::B,
+        PreparedGrid {
+            bpm: 120000,
+            anchor: 0,
+            cue: LaunchCue::Incompatible,
+        },
+    ));
+    refuse(&mut e, TransportNotice::BadLaunchCue);
+    e.command(Command::SetGrid(Deck::B, 120000, 7999));
+    refuse(&mut e, TransportNotice::PairShort);
+    e.command(Command::SetGrid(Deck::B, 120000, 4000));
+    e.command(Command::Play(Deck::A));
+    refuse(&mut e, TransportNotice::PairBusy);
+    e.command(Command::Toggle(Deck::A));
+    e.command(Command::Playground);
+    e.command(Command::DubToggle);
+    e.render_stereo(BEAT, |_| {});
+    assert_eq!(e.track_positions().map(|d| d.cursor), [4000, 8000]);
+    e.command(Command::DubToggle);
+    e.render_stereo(100, |s| assert_eq!(s, [0.; 2]));
+    assert!(e.track_positions().iter().all(|d| !d.playing));
+}
+
+#[test]
+fn muted_record_cannot_affect_stereo_effects() {
+    let capture = |b| {
+        let mut p = Pair::with_b(b);
+        p.tap(Char(' '));
+        let mut audio = Vec::new();
+        for key in ['1', '5', '6'] {
+            p.tap(Char(key));
+            p.engine.render_stereo(BEAT * 3, |s| audio.push(s));
+        }
+        audio
+    };
+    assert!(capture(0.) == capture(28000.), "muted B changed the output");
+}
+
+#[test]
+fn muted_outgoing_deck_leaves_no_ghost_and_trim_survives() {
+    let mut p = Pair::new();
+    p.tap(Char(' '));
+    p.tap(Char('3'));
+    p.advance(9 * BEAT);
+    for _ in 0..10 {
+        p.tap(Char('q'));
+    }
+    p.tap(Char('u'));
+    p.tap(Char('3'));
+    p.advance(12 * BEAT);
+    assert_eq!(p.faders(), [0, 90]);
+    p.tap(Char('7'));
+    assert!(p.render()[7].contains("Ghost unavailable"));
+    p.tap(Char('t'));
+    p.advance(200);
+    assert!(!p.lib.scene.active());
+    assert!(p.engine.track_positions().iter().all(|d| !d.playing));
+    assert_eq!(p.faders(), [100, 0]);
+}
