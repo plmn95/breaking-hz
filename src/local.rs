@@ -1069,6 +1069,15 @@ impl Transport {
         Some((bpm, phase.div_ceil(u64::from(bpm)) as usize))
     }
 
+    pub(crate) fn nudge_shift(&self, i: usize) -> f64 {
+        let t = &self.tracks[i];
+        if t.nudge.delta == 0 {
+            0.
+        } else {
+            f64::from(t.nudge.delta) / f64::from(t.bpm().max(1))
+        }
+    }
+
     pub(crate) fn remaining(&self, i: usize) -> usize {
         let t = &self.tracks[i];
         (t.end() - t.cursor).div_ceil(t.step()) as usize

@@ -1134,3 +1134,92 @@ fn same_tempo_restart_reanchors_the_two_bar_loop() {
     assert!(p.render()[5].contains("Repeat"));
     assert_eq!(p.engine.track_positions()[0].cursor, 1000);
 }
+
+fn constant_deck(engine: &mut Engine, deck: Deck, stereo: [f32; 2]) {
+    assert!(engine.load_prepared(
+        deck,
+        &mut vec![stereo; 120000],
+        Some(PreparedGrid {
+            bpm: 120000,
+            anchor: 0,
+            cue: LaunchCue::GridStart
+        })
+    ));
+}
+
+fn repeating_solo() -> Engine {
+    let mut e = Engine::local(Grid::new(8000));
+    constant_deck(&mut e, Deck::A, [0.44; 2]);
+    e.command(Command::Toggle(Deck::A));
+    e.render_stereo(BEAT, |_| {});
+    e.command(Command::LoopMix);
+    e.render_stereo(7 * BEAT, |_| {});
+    assert_eq!(e.track_positions()[0].cursor, 0);
+    e
+}
+
+#[test]
+fn pausing_before_return_keeps_the_mix_stopped_through_the_seam() {
+    let mut e = repeating_solo();
+    e.command(Command::LoopMix);
+    e.render_stereo(8 * BEAT - 10, |_| {});
+    e.command(Command::DubToggle);
+    e.render_stereo(100, |_| {});
+    e.render_stereo(256, |s| assert_eq!(s, [0.; 2]));
+    assert!(!e.track_positions()[0].playing);
+    e.command(Command::DubToggle);
+    e.render_stereo(160, |_| {});
+    assert!(e.track_positions()[0].cursor >= 8 * BEAT);
+}
+
+#[test]
+fn escaping_a_paused_repeat_cannot_emit_the_parked_live_sample() {
+    let mut e = repeating_solo();
+    e.command(Command::DubToggle);
+    e.render_stereo(100, |_| {});
+    e.command(Command::Clear);
+    e.render_stereo(256, |s| assert_eq!(s, [0.; 2]));
+    e.command(Command::DubToggle);
+    e.render_stereo(100, |_| {});
+    e.render_stereo(100, |s| assert!(s[0] > 0.21));
+}
+
+#[test]
+fn an_ungridded_replacement_cannot_inherit_the_last_stopped_reply() {
+    let mut p = Pair::local(14000., Some(0));
+    p.tap(Char('a'));
+    p.advance(1800);
+    p.tap(Char('1'));
+    p.tap(Char('2'));
+    p.advance(2 * BEAT);
+    assert!(p.render()[7].contains("Kept"));
+    p.tap(Char('a'));
+    p.advance(200);
+    assert!(p.engine.load(Deck::A, &mut vec![[0., 0.4]; 80000]));
+    for _ in 0..10 {
+        p.tap(Char('w'));
+    }
+    p.tap(Char('a'));
+    p.advance(500);
+    p.engine
+        .render_stereo(4 * BEAT, |s| assert_eq!(s, [0., 0.2]));
+}
+
+#[test]
+fn repeating_the_nudged_reference_wraps_on_its_shifted_bar() {
+    for earlier in [true, false] {
+        let mut e = Engine::local(Grid::new(8000));
+        constant_deck(&mut e, Deck::B, [0.44; 2]);
+        constant_deck(&mut e, Deck::A, [0.; 2]);
+        e.command(Command::Sync(Deck::B));
+        e.command(Command::Toggle(Deck::B));
+        e.render_stereo(2 * BEAT, |_| {});
+        e.command(Command::Nudge(Deck::B, earlier));
+        e.render_stereo(8 * BEAT, |_| {});
+        let at = e.track_positions()[1].cursor;
+        assert_eq!(at, if earlier { 40040 } else { 39960 });
+        e.command(Command::LoopMix);
+        e.render_stereo(12 * BEAT - at, |_| {});
+        assert_eq!(e.track_positions()[1].cursor, 4 * BEAT);
+    }
+}

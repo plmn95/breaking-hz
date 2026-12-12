@@ -19,7 +19,7 @@ pub(in crate::engine) struct History {
     bridge: Option<(Stereo, usize)>,
     bridge_on_release: bool,
     fade: usize,
-    last: Stereo,
+    pub(super) last: Stereo,
 }
 impl History {
     pub fn new(size: usize, rate: u32) -> Self {
@@ -148,6 +148,15 @@ impl History {
     }
 }
 impl Dub {
+    pub(super) fn follow_armed_bar(&mut self) {
+        if let Some((at, len)) = self.history.seam {
+            let beat = ((at as f64 + self.live.phase_shift) / self.beat).round() as usize;
+            let adjusted = self.beat_frame(beat).max(self.frame + 1);
+            let start = adjusted.saturating_sub(len).max(self.history.valid_from);
+            self.history.seam = Some((adjusted, adjusted - start));
+        }
+    }
+
     pub fn loop_mix(&mut self) {
         if self.history.active() {
             self.history.release(false);
@@ -163,11 +172,11 @@ impl Dub {
             if next < 2 {
                 continue;
             }
-            let edge = |n: usize| (n as f64 * 4. * self.beat).round() as usize;
+            let edge = |n: usize| self.beat_frame(n * 4);
             let (start, end) = (edge(next - 2), edge(next));
             if start >= self.history.valid_from && end < self.end {
                 // Arming stops automation. Finish any tap that arrived just
-                // before L, including taps in the very same audio buffer.
+                // before T, including taps in the very same audio buffer.
                 let trades = self.blend.moves.map(|m| m.filter(|m| m.trade));
                 self.hold();
                 self.blend.moves = trades;

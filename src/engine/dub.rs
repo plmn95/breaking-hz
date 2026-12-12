@@ -239,7 +239,8 @@ pub(super) struct Dub {
 impl Dub {
     pub fn new(rate: u32, tempo: u32) -> Self {
         let beat = rate as f64 * 60000. / tempo as f64;
-        let n = beat.ceil() as usize + 2;
+        // A sustained negative nudge can stretch even the slowest beat.
+        let n = (beat / 0.95).ceil() as usize + 2;
         Self {
             live: Default::default(),
             trade_send: None,
@@ -388,6 +389,7 @@ impl Dub {
         self.last_enter = None;
         self.plan = None;
         self.suggestion = None;
+        self.live.phase_shift = 0.;
         self.frame = 0;
         self.tick = 0;
         self.boundary = self.beat.round() as usize;
@@ -482,10 +484,13 @@ impl Dub {
             self.empty = true;
         }
     }
+    fn beat_frame(&self, beat: usize) -> usize {
+        (beat as f64 * self.beat - self.live.phase_shift).round() as usize
+    }
     fn bar_ahead(&self, bars: usize) -> usize {
         // Commands arrive before processing the frame at a beat boundary.
         let beat = self.tick + usize::from(self.frame >= self.boundary);
-        (((beat / 4 + bars) * 4) as f64 * self.beat).round() as usize
+        self.beat_frame((beat / 4 + bars) * 4)
     }
     pub fn toggle_master(&mut self) {
         self.master.toggle(self.gate == 0.);
@@ -793,7 +798,7 @@ impl Dub {
     }
     fn on_beat(&mut self) {
         self.tick += 1;
-        self.boundary = ((self.tick + 1) as f64 * self.beat).round() as usize;
+        self.boundary = self.beat_frame(self.tick + 1);
         if self.pending && self.tick >= self.capture_tick {
             self.pending = false;
             if self.kind == Gesture::Ghost && self.ghost.len > 0 {
@@ -860,7 +865,7 @@ impl Dub {
     }
     // Count from the actual launch sample so each kept bar starts at phase zero.
     fn phase(&self, start: usize) -> f64 {
-        let first = (start as f64 * self.beat).round() as usize;
+        let first = self.beat_frame(start);
         self.frame.saturating_sub(first) as f64 / self.beat
     }
     fn answer(&self) -> Stereo {

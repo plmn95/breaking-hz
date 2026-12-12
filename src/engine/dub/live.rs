@@ -11,17 +11,23 @@ pub(super) struct Live {
     pause_gain: f32,
     pub(super) entry: Option<(usize, Command)>,
     clock: Option<u32>,
+    pub(super) phase_shift: f64,
     pub(super) engaged: bool,
     pub(super) depth: f32,
 }
 
 impl Dub {
     pub(in crate::engine) fn replaced(&mut self, i: usize, other_playing: bool) {
+        self.release_mix();
         if !other_playing && !self.live.resume[1 - i] {
-            self.live.clock = None;
+            // The last source went away. An ungridded replacement never
+            // calls align, so drop the old reply and sends here.
+            self.reset();
+            self.live = Live::default();
+            self.master.reset_levels();
+            self.end = 0;
         }
         self.live.resume[i] = false;
-        self.release_mix();
 
         self.bass[i] = [0.; 2];
         self.upper[i] = [0.; 2];
@@ -144,11 +150,16 @@ impl Dub {
             match cmd {
                 Command::DubToggle => self.running = !self.running,
                 Command::Clear => {
-                    self.clear();
                     if !self.running {
+                        // The live decks are parked behind the loop. Fade
+                        // from the replay level, never the old live level.
+                        self.live.paused = true;
+                        self.live.last = self.history.last;
+                        self.live.pause_gain = self.gate;
                         self.live.resume = playing;
                         tr.toggle_selected(playing, rate);
                     }
+                    self.clear();
                 }
                 Command::LoopMix => self.loop_mix(),
                 Command::Transition(Pace::Smart) if self.live.engaged => self.history.release(true),
@@ -323,10 +334,16 @@ impl Dub {
                 if self.running { 1. } else { 0. },
                 1. / (self.rate * 0.008),
             );
-            if self.gate == 0. {
-                return [0.; 2];
+            if !self.running {
+                // A fade must never consume the pending return boundary.
+                return self.history.last.map(|x| x * self.gate);
             }
-            return self.replay(tr);
+            let sample = self.replay(tr);
+            if !self.history.active() && self.gate < 1. {
+                self.live.paused = true;
+                self.live.pause_gain = self.gate;
+            }
+            return sample;
         }
         if !tr.queued() {
             self.live.entry = None;
@@ -343,7 +360,7 @@ impl Dub {
             let ([a, b], click) = tr.next(rate);
             let a = channels[0].process(a, mixer);
             let b = channels[1].process(b, mixer);
-            if self.live.engaged || self.fx > 0.000001 {
+            if self.live.paused || self.live.engaged || self.fx > 0.000001 {
                 // Fade the last post-mix frame, never the two unweighted sources.
                 self.live.paused = true;
                 slide(&mut self.live.pause_gain, 0., mixer.step * 4.);
@@ -357,6 +374,13 @@ impl Dub {
         if !self.live.engaged {
             let i = usize::from(!playing[0] || (playing[1] && channels[0].fader == 0));
             self.align(tr, i);
+            let shift = tr.nudge_shift(i);
+            if shift != 0. {
+                // Move the grid, never the monotonic history write cursor.
+                self.live.phase_shift += shift;
+                self.boundary = self.beat_frame(self.tick + 1);
+                self.follow_armed_bar();
+            }
             if self.live.depth == 0. {
                 self.blend.bands =
                     [if playing == [true, true] && channels.iter().all(|c| c.fader > 0) {

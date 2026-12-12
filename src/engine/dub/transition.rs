@@ -176,8 +176,8 @@ impl Dub {
             b.schedule(2, now, 4 * beat, high).finish = finish;
             b.schedule(1, now, 8 * beat, mid).finish = finish;
             let bar = 4. * self.beat;
-            let swap = (plan.landing as f64 / bar).round() as usize;
-            let edge = |n: usize| (n as f64 * bar).round() as usize;
+            let swap = ((plan.landing as f64 + self.live.phase_shift) / bar).round() as usize;
+            let edge = |n: usize| (n as f64 * bar - self.live.phase_shift).round() as usize;
             plan.replies = [swap + 1, swap.saturating_sub(4)]
                 .into_iter()
                 .find(|&n| edge(n) >= now + 8 * beat && edge(n + 3) + beat < release)

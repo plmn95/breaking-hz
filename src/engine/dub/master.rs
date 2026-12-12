@@ -42,6 +42,15 @@ impl Master {
         }
     }
 
+    pub(super) fn reset_levels(&mut self) {
+        self.reference = 0.;
+        self.mixed = 0.;
+        self.gain = 1.;
+        self.balance = [1.; 2];
+        self.gains = self.balance;
+        self.meters.fill(0.);
+    }
+
     pub fn toggle(&mut self, silent: bool) {
         self.enabled = !self.enabled;
         if silent {
