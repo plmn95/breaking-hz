@@ -146,9 +146,10 @@ least one beat after its cue. Both fade to a stop when either track ends.
 | Key | Playground action |
 | --- | --- |
 | Space | Run or pause both decks |
-| Enter | Commit to Smart, shorten a committed transition to Quick, or finish on loop return |
+| Enter | Start Smart or queue a Smart finish on loop return |
 | H | Hold the current low, mid and high balance while both records advance |
-| K / J | Request Quick / Journey directly |
+| K / J | Finish by the next bar with Quick or start a longer Journey |
+| X | Toggle automatic tape echo for Smart and Journey |
 | L | Arm a two-bar mix loop, cancel while armed or release at the next wrap |
 | 1 | Throw the current audible beat into tape echo and a one-bar reply |
 | 5 | Scatter the beat into syncopated quarter-beat slices |
@@ -183,14 +184,32 @@ each side. A stray kick can survive a breakdown, so it checks whether
 the pulse persists across a majority of beats. It checks the bright
 attacks on odd and even beats separately to catch a new backbeat.
 Watch for incoming bass, fading outgoing bass, midrange space or a rhythm
-change. The countdown shows beats to the bass handoff, then beats to exit.
-Once committed, the timing stays fixed until you intervene. The player
-moves the bands without seeking, adding repeats or triggering effects.
+change. A clear, sustained bass change takes priority over a brighter
+percussion change. The countdown separates the bass swap from the point
+when the other deck plays solo.
 
-Use **K** or press **Enter** again for Quick by the next bar. **J** looks
-for a longer journey of 16–32 bars. Weak evidence or a nearby track end
-favors an earlier Smooth finish. These estimates depend on aligned grids.
-They can miss gradual or syncopated changes and cannot judge key or phrasing.
+#### Choose the pace
+
+- **K** takes you to the destination by the next bar. Quick adds no echo.
+- **Enter** starts Smart. It takes up to eight bars and usually two when
+  neither track has a clear change ahead. Repeated presses leave the plan
+  alone. If you kept tapping through the exit, let a beat pass before you
+  use Enter for the return. Use **K** to shorten a plan.
+- **J** starts Journey. It aims for the 16th bar line and can wait up to
+  the 32nd for a later change. An early bass swap leaves both decks in the
+  mix. The incoming highs enter first. When there is room, the decks trade
+  the midrange for four bars around the swap. Watch **MID A** and **MID B**.
+  Press **H** to keep that balance or **L** to repeat what you heard.
+
+Smart and Journey send short accents from the outgoing track into a
+filtered, beat-synced tape echo. **X** stops new sends or turns them
+back on. Existing tails decay. Manual sampler gestures take priority.
+**X** keeps its setting until you quit the app.
+
+All three moves shorten near a track end. They leave the playheads
+running. The timing depends on the grids. Band changes can miss gradual
+or syncopated entrances. The player cannot identify lyrics, separate
+instruments, check key compatibility or guarantee a drop.
 
 #### Repeat what you heard
 

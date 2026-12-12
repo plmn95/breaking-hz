@@ -8,12 +8,18 @@ pub(super) const HELP: &[&str] = &[
     "Playground   T returns to mixer",
     "Space starts or pauses both.",
     "Enter Smart finish within 8 bars.",
-    "Enter again or K Quick next bar.",
-    "J Journey looks 16–32 bars ahead.",
-    "Weak evidence favors early Smooth.",
-    "Tip suggests a change. Enter locks",
-    "it in. Beats count to bass, then",
-    "to the destination playing solo.",
+    "Enter locks the timing. Repeating",
+    "it leaves the finish in place.",
+    "K exits by the next bar.",
+    "J blends for 16–32 bars or until",
+    "the shorter track runs out.",
+    "Mids trade places for four bars",
+    "when there’s room. H keeps the mix.",
+    "Tip suggests a bass swap. The end",
+    "is when one deck plays solo.",
+    "X toggles automatic tape echo.",
+    "Smart and Journey send outgoing",
+    "mids. Manual effects take over.",
     "H holds the mix. Both decks play.",
     "← A  B → pick the destination.",
     "Enter to finish from here.",
@@ -54,6 +60,7 @@ pub(super) fn command(key: KeyCode) -> Option<Command> {
         Char('k' | 'K') => Command::Transition(Pace::Quick),
         Char('h' | 'H') => Command::Hold,
         Char('l' | 'L') => Command::LoopMix,
+        Char('x' | 'X') => Command::AutoEcho,
         Char('m' | 'M') => Command::SmartMaster,
         Char(' ') => Command::DubToggle,
         Char('1') => Command::Throw(Gesture::Tape),
@@ -273,7 +280,9 @@ impl Scene {
         } else {
             "4 Bass"
         };
-        let [pace, why, beats, exit, mode, left, ..] = self.timeline;
+        let [pace, why, beats, exit, mode, left, echo, flags] = self.timeline;
+        let reply = flags & 0x7f;
+        let repeated = flags >> 7 != 0;
         let target = ["A", "B"][dest];
         let reason = ["Smooth", "Bass in", "Bass out", "Mid space", "Rhythm"][why as usize];
         let beats_left = |n| {
@@ -286,14 +295,22 @@ impl Scene {
         let message = if mode > 0 {
             let state = ["", "Armed", "Repeat", "Release", "Release+Smart"][mode as usize];
             format!("L {state} {} → {target}", beats_left(left))
+        } else if pace == 2 {
+            format!("Quick → {target} in {}", beats_left(exit))
         } else if pace > 0 {
-            let name = ["", "Smart", "Quick", "Journey"][pace as usize];
-            let time = if beats > 0 {
-                beats_left(beats)
+            let name = if pace == 3 { "Journey" } else { "Smart" };
+            if area.width >= 72 {
+                let swap = if beats > 0 {
+                    format!("{reason} · {}", beats_left(beats))
+                } else {
+                    "Bass swapped".into()
+                };
+                format!("{name} → {target} {swap}   Solo in {}", beats_left(exit))
+            } else if beats > 0 {
+                format!("{name} → {target} {reason} {beats}b End {exit}b")
             } else {
-                format!("· Solo in {exit}b")
-            };
-            format!("{name} → {target} {reason} {time}")
+                format!("{name} → {target} · Solo in {}", beats_left(exit))
+            }
         } else if finishing || data >> 28 & 1 != 0 {
             format!("{action} → {target}   {bass}")
         } else {
@@ -302,13 +319,23 @@ impl Scene {
         let keys = match mode {
             1 => "L Cancel  H Hold  Enter Finish",
             2.. => "Locked · L Exit  Enter Finish  Esc",
-            _ if pace > 0 => "Enter Quick  H Hold  L Loop",
+            _ if repeated && pace == 2 => "Quick set  H Hold  L Loop",
+            _ if repeated && pace > 0 => "Already set  K Quick  H Hold  L Loop",
+            _ if repeated && !holding => "Solo · Wait a beat to return",
+            _ if pace == 2 => "H Hold  L Loop  J Journey",
+            _ if pace > 0 => "K Quick  H Hold  L Loop  Committed",
             _ if holding => "Enter Finish  ← A  B →  L Loop",
+            _ if area.width < 72 => "Enter Smart J Journey K Quick L Loop",
             _ => "Enter Smart  H Hold  L Loop  4 Bass",
         };
         let mut status = vec![Span::styled(message, Style::new().fg(DECK[dest]).bold())];
         if mode == 0 && area.width >= 72 {
-            status.push(Span::raw("    K Quick  J Journey  3 Manual"));
+            let choices = match pace {
+                1 => "J Journey",
+                2 | 3 => "",
+                _ => "K Quick  J Journey",
+            };
+            status.push(Span::raw(format!("   {choices}  3 Manual")));
         }
         lines.push(Line::from(status));
         if layout.is_some() {
@@ -360,10 +387,32 @@ impl Scene {
             "Track ended · T returns to mixer".into()
         } else if data >> 54 & 1 != 0 {
             "Ghost unavailable · finish blend".into()
+        } else if reply > 0 && self.shape() == 0 && stage == 0 {
+            let lead = ["A", "B"][usize::from((data >> 8 & 255) >= 50)];
+            format!("MID {lead}  Bar {reply}/4  H Hold")
+        } else if stage == 0 && self.shape() == 0 {
+            "1 Catch a beat".into()
         } else {
             format!("{gesture} {} · {status}  {hint}", 1 + (state >> 22 & 3))
         };
-        lines.push(Line::styled(label, Style::new().fg(AMBER).bold()));
+        let mut sampler = vec![Span::styled(label, Style::new().fg(AMBER).bold())];
+        if mode < 2
+            && pace != 2
+            && data >> 54 & 1 == 0
+            && state >> 39 & 1 == 0
+            && (area.width >= 48 || (stage == 0 && self.shape() == 0))
+        {
+            let state = ["Off", "On", "Send"][echo as usize];
+            sampler.push(Span::styled(
+                format!("  X Echo {state}"),
+                if echo == 2 {
+                    Style::new().bg(AMBER).fg(BG)
+                } else {
+                    Style::new().fg(AMBER)
+                },
+            ));
+        }
+        lines.push(Line::from(sampler));
         let gestures = if mode >= 2 {
             "Space Pause   Esc Return now"
         } else {

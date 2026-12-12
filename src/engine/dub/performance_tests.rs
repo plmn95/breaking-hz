@@ -562,3 +562,182 @@ fn rounded_frame_counts_do_not_add_a_beat_to_the_countdown() {
     assert_eq!(beats_left(1, beat), 1);
     assert_eq!(beats_left(0, beat), 0);
 }
+
+#[test]
+fn journey_keeps_a_split_groove_even_without_a_detected_change() {
+    for dest in 0..2 {
+        let mut e = arrangement(dest, 40, |_, _| 0.3);
+        e.command(Command::Transition(Pace::Journey));
+        peak(&mut e, 3 * BAR);
+        let d = e.dub.as_ref().unwrap();
+        let split = d.blend.bands;
+        let [bass, mid, high] = split.map(|v| if dest == 1 { v } else { 1. - v });
+        assert!(
+            bass == 0. && (0.1..0.45).contains(&mid) && high > 0.6,
+            "groove {split:?}"
+        );
+        peak(&mut e, 5 * BAR);
+        assert_eq!(e.dub.as_ref().unwrap().blend.bands, split);
+        peak(&mut e, 7 * BAR);
+        assert!(e.dub.as_ref().unwrap().blend.finish);
+        peak(&mut e, BAR + 1);
+        assert_eq!(e.dub.as_ref().unwrap().blend.bands, [dest as f32; 3]);
+    }
+}
+
+#[test]
+fn journey_uses_an_early_bass_change_without_ending_the_mix() {
+    let mut e = arrangement(1, 25, |i, b| if i == 0 && b >= 28 { 0.05 } else { 0.4 });
+    e.command(Command::Transition(Pace::Journey));
+    peak(&mut e, 8 * BAR);
+    let [low, mid, high] = e.dub.as_ref().unwrap().blend.bands;
+    assert!(
+        low == 1. && mid < 0.5 && high > 0.6,
+        "bass {low} mid {mid} high {high}"
+    );
+    e.command(Command::Hold);
+    peak(&mut e, 9 * BAR);
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands, [low, mid, high]);
+    e.command(Command::Steer(false));
+    e.command(Command::Transition(Pace::Smart));
+    peak(&mut e, 4 * BAR);
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands, [0.; 3]);
+}
+
+#[test]
+fn enter_repeats_do_not_rush_or_reverse_the_handoff() {
+    let mut e = arrangement(1, 30, |_, _| 0.3);
+    for _ in 0..32 {
+        e.command(Command::Transition(Pace::Smart));
+        peak(&mut e, BEAT / 2);
+    }
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands, [1.; 3]);
+    peak(&mut e, 2 * BEAT);
+    e.command(Command::Transition(Pace::Smart));
+    peak(&mut e, 2 * BAR + 1);
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands, [0.; 3]);
+    e.command(Command::Transition(Pace::Journey));
+    e.command(Command::Transition(Pace::Smart));
+    peak(&mut e, 2 * BAR);
+    assert!(e.dub.as_ref().unwrap().blend.finish);
+    e.command(Command::Transition(Pace::Quick));
+    peak(&mut e, BAR);
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands, [1.; 3]);
+}
+
+#[test]
+fn journey_trades_bass_when_the_kick_recedes_before_a_brighter_change() {
+    let mut e = Engine::local(Grid::new(8000));
+    for (i, deck) in [Deck::A, Deck::B].into_iter().enumerate() {
+        let mut pcm = (0..24 * BAR)
+            .map(|n| {
+                let bass = if i == 0 && n >= 7 * BAR { 0.12 } else { 0.3 };
+                let hats = if i == 1 && n >= 8 * BAR { 0.6 } else { 0. };
+                [bass * (n as f32 * 0.045).sin() + hats * (n as f32 * 2.37).sin(); 2]
+            })
+            .collect();
+        assert!(e.load(deck, &mut pcm));
+        e.command(Command::SetGrid(deck, 120000, 0));
+    }
+    e.command(Command::Playground);
+    e.command(Command::Transition(Pace::Journey));
+    e.command(Command::DubToggle);
+    peak(&mut e, 7 * BAR + BEAT);
+    assert_eq!(e.dub.as_ref().unwrap().blend.bands[0], 1.);
+}
+
+#[test]
+fn automatic_echo_answers_the_outgoing_mids_and_leaves_quick_dry() {
+    for pace in [Pace::Journey, Pace::Smart, Pace::Quick] {
+        let play = |bypass: bool| {
+            let mut e = pair(|i, n, beat| {
+                let b = n / beat;
+                if i == 0 && (b == 3 || b == 19) && n % beat < beat / 3 {
+                    0.38 * (n as f32 * 0.49).sin()
+                } else {
+                    0.
+                }
+            });
+            if bypass {
+                e.command(Command::AutoEcho);
+            }
+            e.command(Command::Transition(pace));
+            let mut reply = 0f32;
+            for b in 0..24 {
+                peak(&mut e, BEAT * 3 / 4);
+                let tail = peak(&mut e, BEAT / 4);
+                if b == 3 || b == 19 {
+                    reply = reply.max(tail);
+                }
+            }
+            reply
+        };
+        let (wet, dry) = (play(false), play(true));
+        assert!(dry < 0.0001, "dry {dry}");
+        if pace == Pace::Quick {
+            assert_eq!(wet, dry);
+        } else {
+            assert!(wet > 0.01, "echo peak {wet}");
+        }
+    }
+}
+
+#[test]
+fn journey_answers_in_bars_without_switching_the_kick_back() {
+    for dest in 0..2 {
+        let start = usize::from(dest == 0);
+        let mut e = arrangement(dest, 25, |i, b| if i == 0 && b >= 28 { 0.05 } else { 0.4 });
+        e.command(Command::Transition(Pace::Journey));
+        peak(&mut e, (8 - start) * BAR + BEAT);
+        for answer in [true, false, true, false] {
+            let [low, mid, high] = e.dub.as_ref().unwrap().blend.bands;
+            let share = if dest == 1 { mid } else { 1. - mid };
+            assert_eq!(low, dest as f32);
+            assert!((high - dest as f32).abs() < 0.4);
+            assert!(
+                if answer { share > 0.85 } else { share < 0.4 },
+                "answer {answer} mid {mid}"
+            );
+            peak(&mut e, BAR);
+        }
+        peak(&mut e, 6 * BAR);
+        assert_eq!(e.dub.as_ref().unwrap().blend.bands, [dest as f32; 3]);
+    }
+}
+
+#[test]
+fn muted_outgoing_deck_cannot_feed_the_automatic_echo() {
+    let mut e = pair(|i, n, _| {
+        if i == 0 {
+            0.5 * (n as f32 * 0.45).sin()
+        } else {
+            0.
+        }
+    });
+    for _ in 0..10 {
+        e.command(Command::Fader(Deck::A, Step::Down));
+    }
+    peak(&mut e, BEAT);
+    e.command(Command::Transition(Pace::Journey));
+    e.render_stereo(25 * BEAT, |frame| assert_eq!(frame, [0.; 2]));
+}
+
+#[test]
+fn kept_sampler_owns_the_send_through_the_bass_change() {
+    let render = |bypass: bool| {
+        let mut e = pair(|_, n, _| 0.3 * (n as f32 * 0.41).sin());
+        if bypass {
+            e.command(Command::AutoEcho);
+        }
+        e.command(Command::Transition(Pace::Smart));
+        e.command(Command::Throw(Gesture::Tape));
+        e.command(Command::Keep);
+        let mut audio = Vec::new();
+        e.render_stereo(9 * BEAT, |frame| audio.push(frame));
+        assert!(e.dub.as_ref().unwrap().held);
+        audio
+    };
+    for (i, (wet, dry)) in render(false).into_iter().zip(render(true)).enumerate() {
+        assert_eq!(wet, dry, "frame {i}");
+    }
+}

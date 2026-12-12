@@ -74,6 +74,7 @@ pub enum Command {
     Transition(Pace),
     Hold,
     LoopMix,
+    AutoEcho,
     SmartMaster,
     Playground,
     Throw(Gesture),
@@ -497,6 +498,7 @@ impl Engine {
                 }
                 Command::Throw(kind) => d.trigger(kind),
                 Command::Keep => d.keep(),
+                Command::AutoEcho => d.auto_echo = !d.auto_echo,
                 Command::SmartMaster => d.toggle_master(),
                 Command::Blend => {
                     d.history.disarm();

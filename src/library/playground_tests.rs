@@ -326,8 +326,10 @@ fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
         assert!(rows.iter().any(|r| r.contains("Scatter")));
         assert!(
             rows.iter()
-                .any(|r| r.contains("Enter Smart  H Hold  L Loop"))
+                .any(|r| r.contains("Enter Smart") && r.contains("L Loop"))
         );
+        assert!(rows.iter().any(|r| r.contains("J Journey")));
+        assert!(rows.iter().any(|r| r.contains("K Quick")));
         if w >= 72 {
             assert!(rows.iter().any(|r| r.contains("K Quick  J Journey")));
         }
@@ -395,7 +397,13 @@ fn live_plans_loop_and_reset_at_minimum_size() {
     p.tap(KeyCode::Enter);
     let lines = p.render();
     assert!(lines[5].contains("Smart → B Smooth"));
-    assert!(lines[10].contains("Enter Quick  H Hold  L Loop"));
+    assert!(lines[10].contains("K Quick  H Hold  L Loop"));
+    assert!(lines[7].contains("X Echo On"));
+    p.tap(Char('x'));
+    assert!(p.render()[7].contains("X Echo Off"));
+    p.tap(KeyCode::Enter);
+    assert!(p.render()[5].contains("Smart → B"));
+    assert!(p.render()[10].contains("Already set  K Quick"));
     p.advance(BEAT);
     p.tap(Char('h'));
     p.tap(KeyCode::Left);

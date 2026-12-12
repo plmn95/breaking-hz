@@ -80,6 +80,7 @@ struct Move {
     duration: usize,
     from: f32,
     to: f32,
+    finish: Option<(usize, usize)>,
 }
 #[derive(Default)]
 struct Blend {
@@ -93,13 +94,14 @@ struct Blend {
     high: f32,
 }
 impl Blend {
-    fn schedule(&mut self, band: usize, start: usize, duration: usize, to: f32) {
-        self.moves[band] = Some(Move {
+    fn schedule(&mut self, band: usize, start: usize, duration: usize, to: f32) -> &mut Move {
+        self.moves[band].insert(Move {
             start,
             duration,
             from: self.bands[band],
             to,
-        });
+            finish: None,
+        })
     }
     fn advance(&mut self, frame: usize) {
         for i in 0..3 {
@@ -108,7 +110,11 @@ impl Blend {
             {
                 if frame - m.start >= m.duration {
                     self.bands[i] = m.to;
-                    self.moves[i] = None;
+                    if let Some((resume, exit)) = m.finish {
+                        self.schedule(i, resume, exit - resume, f32::from(self.target_b));
+                    } else {
+                        self.moves[i] = None;
+                    }
                 } else {
                     self.bands[i] = m.from
                         + (m.to - m.from) * ramp(0., m.duration as f64, (frame - m.start) as f64);
@@ -133,6 +139,9 @@ pub(super) struct Dub {
     pub exiting: bool,
     pub(super) history: history::History,
     plan: Option<transition::Plan>,
+    last_enter: Option<usize>,
+    pub auto_echo: bool,
+    throw_level: f32,
     suggestion: Option<transition::Plan>,
     master: master::Master,
     impact: Option<usize>,
@@ -204,6 +213,9 @@ impl Dub {
             exiting: false,
             history: history::History::new(8 * n, rate),
             plan: None,
+            last_enter: None,
+            auto_echo: true,
+            throw_level: 0.,
             suggestion: None,
             master: master::Master::new(rate as f32, [0.; 2]),
             impact: None,
@@ -324,6 +336,7 @@ impl Dub {
         self.len = 0;
         self.trace = 0;
         self.pulse = 0.;
+        self.throw_level = 0.;
         self.empty = false;
         self.until = 0;
     }
@@ -332,6 +345,7 @@ impl Dub {
         self.wipe();
         self.tape.reset();
         self.history.clear(0, false);
+        self.last_enter = None;
         self.plan = None;
         self.suggestion = None;
         self.frame = 0;
@@ -772,8 +786,12 @@ impl Dub {
         }
         if self.frame >= self.boundary {
             self.on_beat();
-            if self.tick.is_multiple_of(4) && self.plan.is_none() {
-                self.suggest(tr);
+            if self.tick.is_multiple_of(4) {
+                if self.plan.is_some() {
+                    self.trade_mids();
+                } else {
+                    self.suggest(tr);
+                }
             }
         }
         let finishing = self.blend.finish;
@@ -801,6 +819,9 @@ impl Dub {
         // The displayed segments use square-root compression.
         self.master.update(meter_decay * meter_decay);
         let mut bed = [0.; 2];
+        let throw = self.echo_throw();
+        slide(&mut self.throw_level, throw, step);
+        let mut echo_send = [0.; 2];
         let mut outgoing = [0.; 2];
         let mut dry_power = 0.;
         for i in 0..2 {
@@ -814,11 +835,16 @@ impl Dub {
                 let bass = lp(&mut self.bass[i][c], x, self.alpha[0]);
                 let body = lp(&mut self.upper[i][c], x, self.crossover);
                 let gain = self.smoothed[i * 2] * self.master.gains[i];
-                let bands = [
+                let mut bands = [
                     lo * self.smoothed[i * 2 + 1] * bass,
                     mid * (body - bass),
                     hi * (x - body),
                 ];
+                if i == usize::from(!self.blend.target_b) && self.throw_level > 0. {
+                    echo_send[c] = gain * self.throw_level * (bands[1] + 0.25 * bands[2]);
+                    bands[1] *= 1. - 0.58 * self.throw_level;
+                    bands[2] *= 1. - 0.75 * self.throw_level;
+                }
                 for (j, v) in bands.iter().enumerate() {
                     let meter = &mut self.master.meters[i * 3 + j];
                     *meter = meter.max((gain * v).abs());
@@ -898,7 +924,7 @@ impl Dub {
                 answer[c],
                 if self.launch.is_none() { step } else { 2. },
             );
-            send[c] = self.pulse * filtered[c] * 1.3 + self.reply[c] * 0.83;
+            send[c] = self.pulse * filtered[c] * 1.3 + self.reply[c] * 0.83 + echo_send[c] * 2.2;
         }
         self.pulse = (self.pulse - 1. / (self.rate * 0.36)).max(0.);
         let tail = self.tape.process(send, key);
