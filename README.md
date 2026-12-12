@@ -174,10 +174,14 @@ Use **←** or **→** to choose A or B and adjust mids, **↑** or **↓** to
 adjust highs and **4** to trade bass. Press **Enter** to plan again from
 the current sound and positions, even to return to the original deck.
 
-While live, the suggestion updates each bar. The loader measures bass,
-mid and treble energy on the selected WAV timeline, including drift
-correction. The player compares half-bar windows for up to two bars
-before and two bars after candidate downbeats on both matched records.
+While live, **Tip** shows a suggestion that updates each bar. The loader
+measures bass, mid and treble energy on the selected WAV timeline,
+including drift correction. The player compares half-bar windows on
+both matched records for up to two bars on each side of a downbeat.
+It also compares the first sixteenth of each beat across two bars on
+each side. A stray kick can survive a breakdown, so it checks whether
+the pulse persists across a majority of beats. It checks the bright
+attacks on odd and even beats separately to catch a new backbeat.
 Watch for incoming bass, fading outgoing bass, midrange space or a rhythm
 change. The countdown shows beats to the bass handoff, then beats to exit.
 Once committed, the timing stays fixed until you intervene. The player
@@ -193,7 +197,8 @@ They can miss gradual or syncopated changes and cannot judge key or phrasing.
 Press **L** to hold the blend and arm a loop through the end of the
 current bar. A tap exactly on a bar line includes the new bar. The player
 waits for two complete live bars after entry or Clear. It needs room to
-resume before either record ends. Press **L** again while armed to cancel.
+resume before either record ends. Press **L** again or **H** while armed
+to stay live in Hold.
 
 During Repeat, the waveforms and meters follow the captured stereo mix,
 including trims, effects and mastering. A short ramp smooths each wrap.
@@ -241,7 +246,8 @@ through a handoff. It wraps four beats from its own start, even off the
 bar. Up to two bars after it ends, **2** recalls it on the next beat.
 Press **2** again to release it into a tail. **7** uses the outgoing deck’s
 audible contribution during the finish and supports the same variation,
-Keep and Clear controls. A muted outgoing deck leaves no Ghost.
+Keep and Clear controls. Ghost needs a complete audible beat during the
+handoff. A muted deck or a last-instant Quick can leave no Ghost.
 Captures stay in memory for this performance only.
 
 ### Prepare a track

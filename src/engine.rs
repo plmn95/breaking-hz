@@ -484,7 +484,10 @@ impl Engine {
                         self.local.as_mut().unwrap().dub_play(true);
                     }
                 }
-                Command::Clear => d.clear(),
+                Command::Clear => {
+                    d.clear();
+                    d.suggest(self.local.as_ref().unwrap());
+                }
                 Command::LoopMix => d.loop_mix(),
                 Command::Transition(pace) => d.commit(self.local.as_ref().unwrap(), pace),
                 _ if d.history.active() => return,

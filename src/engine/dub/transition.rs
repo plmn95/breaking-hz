@@ -22,11 +22,21 @@ impl Dub {
         let beat = self.beat.round() as usize;
         let last = self.end.saturating_sub(1).max(self.frame);
         let quick = pace == Pace::Quick;
-        let exit = self.bar_ahead(if quick { 1 } else { 2 }).min(last);
+        let next = self.bar_ahead(1);
+        let first = if next < self.frame + beat / 2 { 2 } else { 1 };
+        let exit = if quick {
+            next
+        } else {
+            self.bar_ahead(first + 1)
+        }
+        .min(last);
+        let landing = self.bar_ahead(first);
         let mut plan = Plan {
             pace,
             landing: if quick {
                 exit
+            } else if landing < exit {
+                landing
             } else {
                 self.frame + (exit - self.frame) / 2
             },
@@ -39,15 +49,15 @@ impl Dub {
             return plan;
         }
         let mut best = 0.32;
-        // Leave room for the outgoing mids after the bass trade.
-        let bars = if pace == Pace::Journey { 16..32 } else { 1..8 };
+        let bars = if pace == Pace::Journey {
+            16..32
+        } else {
+            first..8
+        };
         for bar in bars {
             let at = self.bar_ahead(bar);
             if at + 8 * beat > self.end {
                 break;
-            }
-            if at < self.frame + beat / 2 {
-                continue;
             }
             let changes = tr.changes(at - self.frame, self.beat);
             let [bass, mid, high] = changes[dest as usize];
@@ -90,6 +100,7 @@ impl Dub {
     }
     pub fn hold(&mut self) {
         let dest = self.destination();
+        self.history.disarm();
         self.cancel_blend();
         self.blend.open = true;
         self.blend.target_b = dest;
@@ -101,7 +112,6 @@ impl Dub {
             }
             return;
         }
-        self.history.disarm();
         if let Some(plan) = self.plan {
             if pace == Pace::Smart {
                 pace = Pace::Quick;
@@ -117,16 +127,13 @@ impl Dub {
         self.start_finish();
         let now = self.frame;
         let span = plan.exit - now;
-        if pace == Pace::Quick && self.gate > 0. && self.end - plan.exit > self.rate as usize / 100
-        {
+        if pace == Pace::Quick && self.gate > 0. {
             self.history.guard_short_fade(span);
         }
         let lead = plan.landing - now;
         let beat = self.beat.round() as usize;
-        // Let bright incoming percussion enter early. If the outgoing
-        // body opens up, fill it sooner, otherwise carry it past landing.
-        let high = (lead as f32 * (0.95 - 0.35 * plan.rhythm)) as usize;
-        let delay = (lead as f32 * (0.32 - 0.22 * plan.space)) as usize;
+        let high_duration = (lead as f32 * (0.95 - 0.35 * plan.rhythm)) as usize;
+        let mid_delay = (lead as f32 * (0.32 - 0.22 * plan.space)) as usize;
         let width = if plan.reason == 0 {
             (span / 2).min(beat)
         } else {
@@ -134,8 +141,8 @@ impl Dub {
         };
         let start = lead.saturating_sub(width / 2);
         let b = &mut self.blend;
-        b.schedule(2, now, high.min(span), to);
-        b.schedule(1, now + delay, span - delay, to);
+        b.schedule(2, now, high_duration.min(span), to);
+        b.schedule(1, now + mid_delay, span - mid_delay, to);
         b.schedule(0, now + start, width.min(span - start), to);
     }
     pub(super) fn start_finish(&mut self) {
@@ -151,8 +158,8 @@ impl Dub {
         if let Some(p) = self.plan.or(self.suggestion) {
             bytes[0] = self.plan.map_or(0, |p| p.pace as u8 + 1);
             bytes[1] = p.reason;
-            bytes[2] = (p.landing.saturating_sub(self.frame) as f64 / self.beat).ceil() as u8;
-            bytes[3] = (p.exit.saturating_sub(self.frame) as f64 / self.beat).ceil() as u8;
+            bytes[2] = beats_left(p.landing.saturating_sub(self.frame), self.beat);
+            bytes[3] = beats_left(p.exit.saturating_sub(self.frame), self.beat);
         }
         (bytes[4], bytes[5]) = self.history.feedback(self.frame, self.beat);
         u64::from_le_bytes(bytes)

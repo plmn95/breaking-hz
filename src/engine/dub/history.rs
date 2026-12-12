@@ -1,7 +1,5 @@
 use super::*;
 
-// Index by live transport frame. During repeat the writer and all live
-// DSP state stay parked, so the ring itself is the playback buffer.
 pub(in crate::engine) struct History {
     audio: Vec<Stereo>,
     meters: Vec<(u64, [u8; 2])>,
@@ -29,16 +27,14 @@ impl History {
             fade: (rate as usize / 250).max(1),
         }
     }
-    // A Quick command may arrive just one sample before its deadline.
-    // Keep the landing sample-accurate and de-click the output at that edge.
     pub(super) fn guard_short_fade(&mut self, frames: usize) {
         if frames < self.fade {
             self.bridge = Some((self.last, 0));
         }
     }
-    pub fn clear(&mut self, frame: usize) {
-        self.bridge = (self.active() && frame > 0).then_some((self.last, 0));
-        if frame == 0 {
+    pub fn clear(&mut self, frame: usize, sounding: bool) {
+        self.bridge = (self.active() && sounding).then_some((self.last, 0));
+        if !sounding {
             self.last = [0.; 2];
         }
         self.valid_from = frame;
@@ -78,7 +74,7 @@ impl History {
                 self.remaining,
             )
         };
-        (mode, (left as f64 / beat).ceil() as u8)
+        (mode, beats_left(left, beat))
     }
     fn smooth(&mut self, mut sample: Stereo) -> Stereo {
         if let Some((from, n)) = self.bridge {
@@ -95,10 +91,11 @@ impl History {
         &mut self,
         frame: usize,
         sample: Stereo,
+        gate: f32,
         master: &master::Master,
         status: &[ChannelStatus; 2],
     ) -> Stereo {
-        let sample = self.smooth(sample);
+        let sample = self.smooth(sample).map(|x| x * gate);
         let i = frame % self.audio.len();
         self.audio[i] = sample;
         if i.is_multiple_of(128) {

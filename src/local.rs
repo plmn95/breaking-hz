@@ -949,7 +949,7 @@ impl Transport {
     pub(crate) fn changes(&self, ahead: usize, beat: f64) -> [[f32; 3]; 2] {
         self.tracks.each_ref().map(|t| {
             let speed = t.step() as f64 / t.denominator() as f64;
-            t.profile.change(
+            t.profile.band_changes(
                 t.cursor as f64 / t.denominator() as f64 + ahead as f64 * speed,
                 beat * speed,
             )

@@ -220,18 +220,18 @@ fn active_keep_prevents_drop_and_survives_finish() {
 fn master_counts_returns_and_preserves_peak_protection_in_bypass() {
     let mut m = master::Master::new(8000., [0.2; 2]);
     for _ in 0..8000 {
-        m.process([0.6; 2], 2. * 0.3 * 0.3, 1.);
+        m.process([0.6; 2], 2. * 0.3 * 0.3);
     }
     assert_eq!(m.snapshot().to_le_bytes()[7], 20);
     m.toggle(false);
-    let mut previous = m.process([0.6; 2], 0.18, 1.)[0];
+    let mut previous = m.process([0.6; 2], 0.18)[0];
     for _ in 0..8000 {
-        let x = m.process([0.6; 2], 0.18, 1.)[0];
+        let x = m.process([0.6; 2], 0.18)[0];
         assert!((x - previous).abs() < 0.001);
         previous = x;
     }
     assert!((previous - 0.33).abs() < 0.001);
-    assert!(m.process([4.; 2], 1., 1.)[0] < 1.);
+    assert!(m.process([4.; 2], 1.)[0] < 1.);
 }
 
 #[test]
@@ -444,4 +444,121 @@ fn quick_at_last_sample_preserves_seam() {
     assert_eq!(e.dub.as_ref().unwrap().blend.bands, [1.; 3]);
     e.render_stereo(100, |s| previous = s[0]);
     assert!(previous < -0.2);
+}
+
+#[test]
+fn smart_tracks_the_kick_pattern_through_an_isolated_hit() {
+    for incoming in [true, false] {
+        let mut e = pair(|deck, n, beat| {
+            let b = n / beat;
+            let pulse = if incoming {
+                b >= 12 || b == 9
+            } else {
+                b < 12 || b == 14
+            };
+            if deck == usize::from(incoming) && pulse && n % beat < beat / 4 {
+                0.6 * (0.055 * n as f32).sin()
+            } else {
+                0.
+            }
+        });
+        e.command(Command::Transition(Pace::Smart));
+        let p = e.dub.as_ref().unwrap().plan.unwrap();
+        assert_eq!(
+            (p.reason, p.landing),
+            (if incoming { 1 } else { 2 }, 3 * BAR)
+        );
+    }
+}
+
+#[test]
+fn smart_distinguishes_a_new_backbeat_from_a_single_accent() {
+    for sustained in [false, true] {
+        let mut e = pair(|deck, n, beat| {
+            let b = n / beat;
+            let accent = b == 9 || (sustained && b >= 12 && b % 2 == 1);
+            if deck == 1 && accent && n % beat < beat / 4 {
+                0.6 * (2.43 * n as f32).sin()
+            } else {
+                0.
+            }
+        });
+        e.command(Command::Transition(Pace::Smart));
+        let p = e.dub.as_ref().unwrap().plan.unwrap();
+        if sustained {
+            assert_eq!((p.reason, p.landing), (4, 3 * BAR));
+        } else {
+            assert_eq!(p.reason, 0);
+        }
+    }
+}
+
+#[test]
+fn smooth_mid_bar_request_trades_bass_on_a_downbeat() {
+    let mut e = pair(|_, _, _| 0.2);
+    peak(&mut e, BEAT);
+    e.command(Command::Transition(Pace::Smart));
+    let p = e.dub.as_ref().unwrap().plan.unwrap();
+    assert_eq!((p.landing, p.exit), (BAR, 2 * BAR));
+    peak(&mut e, 3 * BEAT);
+    let balance = e.dub.as_ref().unwrap().blend.bands[0];
+    assert!((0.49..0.51).contains(&balance), "B bass share {balance}");
+}
+
+#[test]
+fn clearing_a_paused_loop_never_replays_a_stale_sample() {
+    let mut e = pair(|_, _, _| 0.6);
+    e.command(Command::LoopMix);
+    peak(&mut e, 2 * BAR + BEAT);
+    e.command(Command::DubToggle);
+    peak(&mut e, 100);
+    assert_eq!(peak(&mut e, 1), 0.);
+    e.command(Command::Clear);
+    e.command(Command::DubToggle);
+    let first = peak(&mut e, 1);
+    assert!(first < 0.01, "resume peak {first}");
+    assert!(peak(&mut e, 100) > 0.2);
+}
+
+#[test]
+fn last_instant_quick_stays_smooth_through_track_end() {
+    for remaining in [1, 16, 72] {
+        let mut e = pair(|i, _, _| if i == 0 { 0.6 } else { -0.6 });
+        e.dub.as_mut().unwrap().end = BAR + remaining;
+        let mut previous = 0.;
+        e.render_stereo(BAR - 1, |s| previous = s[0]);
+        e.command(Command::Transition(Pace::Quick));
+        e.render_stereo(remaining + 4, |s| {
+            assert!(
+                (s[0] - previous).abs() < 0.03,
+                "{remaining} frames left: {previous} to {}",
+                s[0]
+            );
+            previous = s[0];
+        });
+        assert_eq!(previous, 0.);
+    }
+}
+
+#[test]
+fn ghost_needs_a_full_outgoing_beat() {
+    for lead in [1, 3 * BEAT] {
+        let mut e = pair(|_, n, _| (n as f32 * 0.08).sin() * 0.5);
+        peak(&mut e, BAR - lead);
+        e.command(Command::Transition(Pace::Quick));
+        peak(&mut e, lead + 1);
+        e.command(Command::Throw(Gesture::Ghost));
+        let d = e.dub.as_ref().unwrap();
+        assert_eq!(d.ghost_missing, lead == 1, "lead {lead}");
+        assert_eq!(d.ghost.len, if lead == 1 { 0 } else { BEAT });
+    }
+}
+
+#[test]
+fn rounded_frame_counts_do_not_add_a_beat_to_the_countdown() {
+    let beat = 48000. * 60000. / 125323.;
+    assert_eq!(beats_left(1654605, beat), 72);
+    assert_eq!(beats_left(183845, beat), 8);
+    assert_eq!(beats_left(1, beat), 1);
+    assert_eq!(beats_left(0, beat), 0);
 }

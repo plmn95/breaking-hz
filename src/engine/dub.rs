@@ -30,6 +30,13 @@ impl Fragment {
     }
 }
 
+fn beats_left(frames: usize, beat: f64) -> u8 {
+    if frames == 0 {
+        0
+    } else {
+        1 + ((frames - 1) as f64 / beat) as u8
+    }
+}
 fn ramp(start: f64, end: f64, t: f64) -> f32 {
     let x = ((t - start) / (end - start)).clamp(0., 1.) as f32;
     x * x * (3. - 2. * x)
@@ -324,7 +331,7 @@ impl Dub {
         self.after_clear = None;
         self.wipe();
         self.tape.reset();
-        self.history.clear(0);
+        self.history.clear(0, false);
         self.plan = None;
         self.suggestion = None;
         self.frame = 0;
@@ -346,7 +353,7 @@ impl Dub {
         self.gate = 0.;
     }
     pub fn clear(&mut self) {
-        self.history.clear(self.frame);
+        self.history.clear(self.frame, self.gate > 0.);
         self.after_clear = None;
         self.cancel_blend();
         if self.running && self.gate > 0. {
@@ -658,9 +665,10 @@ impl Dub {
             }
         }
         if self.candidate.len > 0 && self.blend.finish && !self.frozen {
-            // Mark this complete beat as frozen until the handoff resolves.
-            self.frozen = self.candidate_audible;
+            self.frozen = self.candidate_audible && self.candidate.len == self.written;
             if !self.frozen {
+                self.candidate_audible = false;
+                self.candidate.peaks.fill(0);
                 self.candidate.len = 0;
             }
         }
@@ -779,6 +787,9 @@ impl Dub {
                 std::mem::swap(&mut self.saved, &mut self.ghost.audio);
                 self.ghost_in_saved = true;
             }
+            if !self.frozen {
+                self.candidate.len = 0;
+            }
             std::mem::swap(&mut self.ghost, &mut self.candidate);
             self.ghost_missing = false;
         }
@@ -827,8 +838,6 @@ impl Dub {
                     && !self.frozen
                 {
                     self.candidate_audible |= sample.abs() > 1e-7;
-                    // Automatic finishes may start partway through a beat.
-                    // Never expose unwritten samples from the previous Ghost.
                     self.candidate.audio[self.candidate.len][c] = 0.77 * sample;
                     self.candidate.peaks[col] =
                         self.candidate.peaks[col].max((sample.abs() * 308.) as u8);
@@ -901,10 +910,10 @@ impl Dub {
             self.fx = self.fx.max(fx.abs());
             mix[c] = bed[c] + fx;
         }
-        let result = self.master.process(mix, dry_power, self.gate);
+        let result = self.master.process(mix, dry_power);
         let result = self
             .history
-            .record(self.frame, result, &self.master, &self.status);
+            .record(self.frame, result, self.gate, &self.master, &self.status);
         self.frame += 1;
         if self.frame >= self.end {
             self.running = false;
