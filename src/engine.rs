@@ -76,6 +76,7 @@ pub enum Command {
     LoopMix,
     AutoEcho,
     SmartMaster,
+    #[cfg(test)]
     Playground,
     Throw(Gesture),
     Keep,
@@ -86,7 +87,9 @@ pub enum Command {
     TradeHighs,
     TradeMids,
     SwapBass,
-    Capture { displayed_frame: u64 },
+    Capture {
+        displayed_frame: u64,
+    },
     Halve,
     Queue,
     Fader(Deck, Step),
@@ -267,8 +270,10 @@ impl Snapshot {
 pub(crate) mod dub;
 pub use dub::{Gesture, Pace};
 pub struct Engine {
+    // Paired-cue fixture for the pre-existing sample-by-sample DSP tests.
+    #[cfg(test)]
     dub: Option<Box<dub::Dub>>,
-    spare: Option<Box<dub::Dub>>,
+    live: Option<Box<dub::Dub>>,
     grid: Grid,
     local: Option<Transport>,
     a: Vec<f32>,
@@ -298,8 +303,9 @@ impl Engine {
         let a_fader = if local.is_some() { 0 } else { 100 };
         Self {
             grid,
+            #[cfg(test)]
             dub: None,
-            spare: local
+            live: local
                 .as_ref()
                 .map(|_| Box::new(dub::Dub::new(grid.sample_rate, 20_000))),
             local,
@@ -331,17 +337,26 @@ impl Engine {
         self.state
     }
 
-    pub(crate) fn publish(&self, p: &crate::Panel) {
+    fn processor(&self) -> Option<&dub::Dub> {
+        #[cfg(test)]
         if let Some(d) = &self.dub {
+            return Some(d);
+        }
+        self.live.as_deref()
+    }
+
+    pub(crate) fn publish(&self, p: &crate::Panel) {
+        if let Some(d) = self.processor() {
             d.publish(p);
         } else {
             p.meters.store(0, std::sync::atomic::Ordering::Release);
         }
     }
     pub(crate) fn dub_info(&self) -> u64 {
-        self.dub.as_ref().map_or(0, |d| d.snapshot())
+        self.processor().map_or(0, dub::Dub::snapshot)
     }
     pub fn channel_status(&self) -> [ChannelStatus; 2] {
+        #[cfg(test)]
         if let Some(d) = &self.dub {
             let mut status = d.status;
             if d.running && d.history.active() {
@@ -352,13 +367,32 @@ impl Engine {
             }
             return status;
         }
-        std::array::from_fn(|index| self.channels[index].status())
+        let mut status = self.channels.each_ref().map(Channel::status);
+        if let Some(d) = &self.live
+            && d.history.active()
+        {
+            let levels = d.history.meters(d.frame).levels;
+            for i in 0..2 {
+                status[i].level = if d.running { levels[i] } else { 0 };
+            }
+        }
+        status
     }
 
     pub fn track_positions(&self) -> [TrackPosition; 2] {
-        self.local.as_ref().map_or_else(Default::default, |tr| {
-            tr.positions_behind(self.dub.as_ref().map_or(0, |d| d.history.behind()))
-        })
+        if let Some(d) = &self.live
+            && d.history.active()
+        {
+            return d.history.replay_positions(d.frame, d.running);
+        }
+        let Some(tr) = self.local.as_ref() else {
+            return Default::default();
+        };
+        #[cfg(test)]
+        if let Some(d) = &self.dub {
+            return tr.positions_behind(d.history.behind());
+        }
+        tr.positions()
     }
 
     pub fn launch_wait(&self) -> u64 {
@@ -401,7 +435,7 @@ impl Engine {
         let channel = &mut self.channels[index];
         let positions = local.positions();
         let position = positions[index];
-        if self.dub.is_some()
+        if self.live.as_ref().is_none_or(|d| d.history.armed())
             || self.stop_left.is_some()
             || audio.samples.is_empty()
             || position.armed
@@ -418,6 +452,10 @@ impl Engine {
         }
         let fader = local.replace(deck, audio);
         *channel = Channel::new(fader);
+        self.live
+            .as_mut()
+            .unwrap()
+            .replaced(index, local.playing()[1 - index]);
         if let Some(grid) = grid {
             local.grid(deck, grid);
         }
@@ -426,7 +464,7 @@ impl Engine {
 
     /// Returns false if cueing would interrupt playback or a pending launch.
     pub fn cue(&mut self, deck: Deck) -> bool {
-        if self.dub.is_some() {
+        if self.live.as_ref().is_none_or(|d| d.history.armed()) {
             return false;
         }
         if let Some(local) = &mut self.local
@@ -443,6 +481,10 @@ impl Engine {
                 return false;
             }
             local.cue(deck);
+            self.live
+                .as_mut()
+                .unwrap()
+                .replaced(index, local.playing()[1 - index]);
         }
         true
     }
@@ -458,11 +500,12 @@ impl Engine {
             return;
         }
 
+        #[cfg(test)]
         if command == Command::Playground && self.dub.is_none() {
             if let Some(tr) = &mut self.local {
                 match tr.start_pair(self.grid.sample_rate) {
                     Ok((tempo, end)) => {
-                        let mut d = self.spare.take().unwrap();
+                        let mut d = self.live.take().unwrap();
                         d.begin(tempo, end, tr.levels());
                         d.suggest(tr);
                         self.dub = Some(d);
@@ -472,6 +515,7 @@ impl Engine {
             }
             return;
         }
+        #[cfg(test)]
         if let Some(d) = &mut self.dub {
             if d.exiting || (d.frame == d.end && command != Command::Playground) {
                 return;
@@ -523,12 +567,24 @@ impl Engine {
             }
             return;
         }
+        if let (Some(d), Some(tr)) = (&mut self.live, &mut self.local) {
+            match d.live_command(tr, &mut self.channels, command) {
+                Ok(true) => return,
+                Err(reason) => {
+                    tr.notice = Some(reason);
+                    return;
+                }
+                Ok(false) => {}
+            }
+        }
         if let Command::Cue(deck) = command {
             self.cue(deck);
             return;
         }
 
         if let Some(local) = &mut self.local {
+            let playing = local.playing();
+            let clocks = [0, 1].map(|i| local.clock(i, self.grid.sample_rate));
             match command {
                 Command::Play(deck) => local.play(deck),
                 Command::Toggle(deck) => local.toggle(deck, self.grid.sample_rate),
@@ -558,6 +614,9 @@ impl Engine {
                     step.apply(&mut self.channels[deck as usize].bass_eq)
                 }
                 _ => {}
+            }
+            if let Some(d) = &mut self.live {
+                d.after_transport(local, playing, clocks);
             }
             return;
         }
@@ -605,8 +664,10 @@ impl Engine {
             return [0.0; 2];
         }
 
+        #[cfg(test)]
         if self.dub.as_ref().is_some_and(|d| d.finished_exit()) {
-            self.spare = self.dub.take();
+            self.dub.as_mut().unwrap().clear();
+            self.live = self.dub.take();
             let tr = self.local.as_mut().unwrap();
             tr.cue(Deck::A);
             tr.cue(Deck::B);
@@ -616,21 +677,27 @@ impl Engine {
                 ch.peak = 0.;
             }
         }
-        let mut sample = if let Some(d) = &mut self.dub {
-            d.next(
-                self.local.as_mut().unwrap(),
-                self.grid.sample_rate,
-                self.mixer.meter_decay,
-            )
-        } else {
-            let ([a, b], click) = if let Some(local) = &mut self.local {
-                local.next(self.grid.sample_rate)
+        let mut sample = if let Some(local) = &mut self.local {
+            if let Some(d) = &mut self.live {
+                d.live_sample(local, &mut self.channels, self.mixer, self.grid.sample_rate)
             } else {
-                (self.demo_inputs(), 0.0)
-            };
+                #[cfg(test)]
+                {
+                    self.dub.as_mut().unwrap().next(
+                        local,
+                        self.grid.sample_rate,
+                        self.mixer.meter_decay,
+                        None,
+                    )
+                }
+                #[cfg(not(test))]
+                unreachable!("local transport always has its preallocated mixer")
+            }
+        } else {
+            let [a, b] = self.demo_inputs();
             let a = self.channels[0].process(a, self.mixer);
             let b = self.channels[1].process(b, self.mixer);
-            std::array::from_fn(|index| MIX_GAIN * (a[index] + b[index] + click))
+            std::array::from_fn(|index| MIX_GAIN * (a[index] + b[index]))
         };
         if let Some(left) = &mut self.stop_left {
             *left -= 1;

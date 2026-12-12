@@ -9,6 +9,7 @@ pub(in crate::engine) struct ReplayMeters {
 
 pub(in crate::engine) struct History {
     audio: Vec<Stereo>,
+    positions: Vec<[u64; 2]>,
     meters: Vec<ReplayMeters>,
     valid_from: usize,
     seam: Option<(usize, usize)>,
@@ -24,6 +25,7 @@ impl History {
     pub fn new(size: usize, rate: u32) -> Self {
         Self {
             audio: vec![[0.; 2]; size],
+            positions: vec![[0; 2]; size],
             meters: vec![ReplayMeters::default(); size.div_ceil(128)],
             valid_from: 0,
             seam: None,
@@ -58,6 +60,22 @@ impl History {
     pub fn active(&self) -> bool {
         self.remaining > 0
     }
+    pub(super) fn store_positions(&mut self, frame: usize, positions: [TrackPosition; 2]) {
+        self.positions[frame % self.audio.len()] = positions.map(TrackPosition::encode);
+    }
+    pub(in crate::engine) fn replay_positions(
+        &self,
+        frame: usize,
+        running: bool,
+    ) -> [TrackPosition; 2] {
+        self.positions[(frame - self.remaining) % self.audio.len()].map(|word| {
+            let mut pos = TrackPosition::decode(word);
+            pos.playing &= running;
+            pos.armed = false;
+            pos
+        })
+    }
+    #[cfg(test)]
     pub fn behind(&self) -> usize {
         self.remaining
     }
@@ -189,5 +207,10 @@ impl Dub {
             }
         }
         sample.map(|x| x * self.gate)
+    }
+}
+impl History {
+    pub(in crate::engine) fn armed(&self) -> bool {
+        self.seam.is_some()
     }
 }

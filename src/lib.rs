@@ -57,7 +57,6 @@ impl Default for Panel {
 struct AudioState {
     panel: Panel,
     dub: AtomicU64,
-    playground_reply: AtomicBool,
     snapshot: AtomicU64,
     channels: AtomicU64,
     tracks: [AtomicU64; 2],
@@ -228,12 +227,10 @@ fn stream<T: SizedSample + FromSample<f32>>(
             if state.stop.load(Relaxed) {
                 engine.command(Command::Stop);
             }
-            let mut playground_request = false;
             for _ in 0..COMMAND_CAPACITY {
                 let Ok(command) = inputs.commands.pop() else {
                     break;
                 };
-                playground_request |= command == Command::Playground;
                 if let Command::Cue(deck) = command {
                     if !engine.cue(deck) {
                         let index = deck as usize;
@@ -290,9 +287,6 @@ fn stream<T: SizedSample + FromSample<f32>>(
             });
             engine.publish(&state.panel);
             state.dub.store(engine.dub_info(), Release);
-            if playground_request {
-                state.playground_reply.store(true, Release);
-            }
             state.launch_wait.store(engine.launch_wait(), Relaxed);
             let decks = engine.track_positions();
             for (slot, position) in state.tracks.iter().zip(decks) {

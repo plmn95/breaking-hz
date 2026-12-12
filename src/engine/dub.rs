@@ -1,11 +1,14 @@
 //! Paired transport, three-band crossfade and a one-beat sampler.
 //! Buffers are reserved for the slowest legal tempo before starting the stream.
 mod history;
+mod live;
 mod master;
 mod transition;
 pub use transition::Pace;
 mod space;
 use super::*;
+
+pub(crate) const CAN_RESUME: u64 = 1 << 14;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
@@ -159,8 +162,10 @@ struct TradeSend {
 }
 
 pub(super) struct Dub {
+    live: live::Live,
     trade_send: Option<TradeSend>,
     trade_notice: (u8, usize),
+    #[cfg(test)]
     pub exiting: bool,
     pub(super) history: history::History,
     plan: Option<transition::Plan>,
@@ -236,8 +241,10 @@ impl Dub {
         let beat = rate as f64 * 60000. / tempo as f64;
         let n = beat.ceil() as usize + 2;
         Self {
+            live: Default::default(),
             trade_send: None,
             trade_notice: (0, 0),
+            #[cfg(test)]
             exiting: false,
             history: history::History::new(8 * n, rate),
             plan: None,
@@ -320,9 +327,11 @@ impl Dub {
             empty: false,
         }
     }
+    #[cfg(test)]
     pub fn finished_exit(&self) -> bool {
         self.exiting && self.gate == 0.
     }
+    #[cfg(test)]
     pub fn begin(&mut self, tempo: u32, end: usize, levels: [f32; 2]) {
         self.master = master::Master::new(self.rate, levels);
         self.beat = f64::from(self.rate) * 60000. / f64::from(tempo);
@@ -887,6 +896,12 @@ impl Dub {
         };
         // Trim values use seven bits. Spare high bits carry mode and transport.
         1 << 47
+            | if self.live.resume.contains(&true) {
+                CAN_RESUME
+            } else {
+                0
+            }
+            | (self.live.entry.is_some() as u64) << 15
             | stage << 16
             | (self.shape as u64) << 22
             | self
@@ -895,13 +910,19 @@ impl Dub {
                 .enumerate()
                 .fold(0, |m, (i, v)| m | (*v as u64) << (24 + i * 8))
             | (self.running as u64) << 31
-            | ((self.frame == self.end) as u64) << 39
+            | ((self.frame == self.end && self.end != 0) as u64) << 39
             | ((self.fx * 255.).min(255.) as u64) << 56
     }
-    pub fn next(&mut self, tr: &mut Transport, rate: u32, meter_decay: f32) -> Stereo {
+    pub fn next(
+        &mut self,
+        tr: &mut Transport,
+        rate: u32,
+        meter_decay: f32,
+        mut local: Option<(&mut [Channel; 2], Mixer)>,
+    ) -> Stereo {
         let step = 1. / (self.rate * 0.008);
         slide(&mut self.gate, if self.running { 1. } else { 0. }, step);
-        if !self.history.active() {
+        if local.is_none() && !self.history.active() {
             self.gate = self.gate.min((self.end - self.frame) as f32 * step);
         }
         if self.gate == 0. {
@@ -950,7 +971,15 @@ impl Dub {
         for k in 0..4 {
             slide(&mut self.smoothed[k], self.trims[k] as f32 * 0.01, step);
         }
-        let (tracks, _) = tr.next(rate);
+        let (mut tracks, click) = tr.next(rate);
+        if let Some((channels, mixer)) = &mut local {
+            for i in 0..2 {
+                tracks[i] = channels[i].process(tracks[i], *mixer);
+                self.trims[2 * i] = channels[i].fader;
+                self.trims[2 * i + 1] = channels[i].bass_eq;
+            }
+            slide(&mut self.live.depth, f32::from(self.live.engaged), step);
+        }
         // The displayed segments use square-root compression.
         self.master.update(meter_decay * meter_decay);
         let mut bed = [0.; 2];
@@ -971,16 +1000,29 @@ impl Dub {
                 .blend
                 .bands
                 .map(|p| if i == 0 { (1. - p).sqrt() } else { p.sqrt() });
+            // Local channels have already applied the fader and low EQ.
+            // Resolve the gains once for both stereo samples.
+            let (weights, gain, low_eq, mix_gain) = if local.is_some() {
+                (
+                    [lo, mid, hi].map(|v| 1. + (v - 1.) * self.live.depth),
+                    self.master.gains[i],
+                    1.,
+                    MIX_GAIN,
+                )
+            } else {
+                (
+                    [lo, mid, hi],
+                    self.smoothed[i * 2] * self.master.gains[i],
+                    self.smoothed[i * 2 + 1],
+                    0.77,
+                )
+            };
+            let [lo, mid, hi] = weights;
             for c in 0..2 {
                 let x = tracks[i][c];
                 let bass = lp(&mut self.bass[i][c], x, self.alpha[0]);
                 let body = lp(&mut self.upper[i][c], x, self.crossover);
-                let gain = self.smoothed[i * 2] * self.master.gains[i];
-                let mut bands = [
-                    lo * self.smoothed[i * 2 + 1] * bass,
-                    mid * (body - bass),
-                    hi * (x - body),
-                ];
+                let mut bands = [lo * low_eq * bass, mid * (body - bass), hi * (x - body)];
                 if i == self.throw_deck && self.throw_level > 0. {
                     echo_send[c] = gain * self.throw_level * (bands[1] + 0.25 * bands[2]);
                     bands[1] *= 1. - 0.58 * self.throw_level;
@@ -996,14 +1038,18 @@ impl Dub {
                     let meter = &mut self.master.meters[i * 3 + j];
                     *meter = meter.max((gain * v).abs());
                 }
-                let sample = gain * (bands[0] + bands[1] + bands[2]);
-                let contribution = 0.77 * sample;
+                let sample = if local.is_some() && self.live.depth == 0. {
+                    gain * x
+                } else {
+                    gain * (bands[0] + bands[1] + bands[2])
+                };
+                let contribution = mix_gain * sample;
                 dry_power += contribution * contribution;
                 if i == usize::from(!self.blend.target_b) {
                     outgoing[c] = contribution;
                 }
                 peak = peak.max(sample.abs());
-                bed[c] += 0.77 * sample;
+                bed[c] += contribution;
                 // Capture only the outgoing contribution after band gains and trims.
                 if self.blend.finish
                     && i == usize::from(!self.blend.target_b)
@@ -1011,7 +1057,7 @@ impl Dub {
                     && !self.frozen
                 {
                     self.candidate_audible |= sample.abs() > 1e-7;
-                    self.candidate.audio[self.candidate.len][c] = 0.77 * sample;
+                    self.candidate.audio[self.candidate.len][c] = contribution;
                     self.candidate.peaks[col] =
                         self.candidate.peaks[col].max((sample.abs() * 308.) as u8);
                     self.candidate.len += usize::from(c == 1);
@@ -1083,7 +1129,33 @@ impl Dub {
             self.fx = self.fx.max(fx.abs());
             mix[c] = bed[c] + fx;
         }
-        let result = self.master.process(mix, dry_power);
+        let result = if let Some((channels, _)) = &mut local {
+            for (i, ch) in channels.iter_mut().enumerate() {
+                self.status[i].level = (self.peak[i] * 100.).round().min(100.) as u8;
+                if self.live.engaged {
+                    ch.peak = self.peak[i];
+                }
+            }
+            if finishing && !self.blend.finish {
+                let out = usize::from(!self.blend.target_b);
+                channels[out].gain = 0.;
+                channels[out].fader = 0;
+                self.release_mix();
+            }
+            if self.live.engaged && !tr.playing().iter().all(|v| *v) {
+                self.release_mix();
+            }
+            if self.live.depth > 0. || self.fx > 0.000001 {
+                self.master.process(
+                    mix.map(|v| (v + click * MIX_GAIN) / 0.55),
+                    dry_power / (0.55 * 0.55),
+                )
+            } else {
+                self.master.dry(mix.map(|v| v + click * MIX_GAIN))
+            }
+        } else {
+            self.master.process(mix, dry_power)
+        };
         let result = self.history.record(
             self.frame,
             result,
@@ -1093,7 +1165,7 @@ impl Dub {
             &self.blend,
         );
         self.frame += 1;
-        if self.frame >= self.end {
+        if local.is_none() && self.frame >= self.end {
             self.running = false;
             self.clear();
             self.gate = 0.;

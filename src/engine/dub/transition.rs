@@ -252,6 +252,17 @@ impl Dub {
             bytes[2] = beats_left(p.landing.saturating_sub(self.frame), self.beat);
             bytes[3] = beats_left(p.exit.saturating_sub(self.frame), self.beat);
         }
+        if self.blend.finish && self.plan.is_none() {
+            let exit = self
+                .blend
+                .moves
+                .iter()
+                .flatten()
+                .map(|m| m.start + m.duration)
+                .max()
+                .unwrap_or(self.frame);
+            bytes[3] = beats_left(exit.saturating_sub(self.frame), self.beat);
+        }
         (bytes[4], bytes[5]) = self.history.feedback(self.frame, self.beat);
         bytes[6] = if !self.auto_echo {
             0

@@ -555,13 +555,22 @@ pub enum TransportNotice {
     PairBusy,
     PairGrid,
     PairShort,
+    MatchTempo,
+    StartFirst,
+    Locked,
+    BothPlaying,
+    NoReply,
+    FinishLocked,
+    RaiseVolume,
+    NothingToHold,
+    NeedMoreAudio,
 }
 
 impl TransportNotice {
     pub fn message(code: u64) -> Option<&'static str> {
         Some(match code {
-            1 => "Set A's grid (F) before arming",
-            2 => "Set B's grid (;) before arming",
+            1 => "Set A’s grid in Prep (F)",
+            2 => "Set B’s grid in Prep (;)",
             3 => "Play reference A before arming",
             4 => "Play reference B before arming",
             5 => "A ends before its next bar",
@@ -583,10 +592,19 @@ impl TransportNotice {
             21 => "Playing",
             22 => "Launch cancelled",
             23 => "Reference ends before next beat",
-            24 => "Playground needs two loaded WAVs",
-            25 => "Stop both decks and cancel queues",
+            24 => "Tab · load the other WAV first",
+            25 => "Cancel queue with D/L first",
             26 => "Set both grids in Prep (F and ;)",
-            27 => "Need one beat after both cues",
+            27 => "Too short · try an earlier cue",
+            28 => "Match tempo first with Z or M",
+            29 => "Start a deck with A or J first",
+            30 => "Repeat locked · T release or Esc",
+            31 => "Start both decks with 3 Blend",
+            32 => "No reply · tap 1, 5 or 6 first",
+            33 => "Finishing · B Hold to steer",
+            34 => "Raise volume with W or I first",
+            35 => "Nothing to hold · 3 starts a blend",
+            36 => "Too close to end · try 8 Quick",
             _ => return None,
         })
     }
@@ -633,7 +651,11 @@ impl Transport {
         std::array::from_fn(|index| {
             let track = &self.tracks[index];
             let armed = self.launch.is_some_and(|(incoming, _)| incoming == index);
-            let cursor = track.cursor.saturating_sub(behind as u64 * track.step());
+            let cursor = if track.playing {
+                track.cursor.saturating_sub(behind as u64 * track.step())
+            } else {
+                track.cursor
+            };
             TrackPosition {
                 cursor: (cursor / track.denominator()) as usize,
                 fractional_frame: ((cursor % track.denominator()) * 256 / track.denominator())
@@ -705,6 +727,14 @@ impl Transport {
         } else {
             self.notice = Some(TransportNotice::Resumed);
             self.play(deck);
+        }
+    }
+
+    pub(crate) fn toggle_selected(&mut self, selected: [bool; 2], rate: u32) {
+        for (i, deck) in [Deck::A, Deck::B].into_iter().enumerate() {
+            if selected[i] {
+                self.toggle(deck, rate);
+            }
         }
     }
 
@@ -907,7 +937,7 @@ impl Transport {
         }
     }
 
-    pub(crate) fn next(&mut self, rate: u32) -> ([Stereo; 2], f32) {
+    pub(crate) fn launch_due(&mut self, rate: u32) {
         if let Some((incoming, target)) = self.launch
             && self.tracks[1 - incoming].cursor >= target
         {
@@ -928,6 +958,9 @@ impl Transport {
             track.update_filter();
             self.launch = None;
         }
+    }
+    pub(crate) fn next(&mut self, rate: u32) -> ([Stereo; 2], f32) {
+        self.launch_due(rate);
         let click = self
             .metronome
             .map_or(0.0, |deck| self.tracks[deck as usize].click(rate));
@@ -973,6 +1006,7 @@ impl Transport {
         let frame = (t.cursor as f64 + ahead as f64 * t.step() as f64) / native;
         t.profile.drop_at(frame, rate as f64 * 60000. / native)
     }
+    #[cfg(test)]
     pub(crate) fn start_pair(&mut self, rate: u32) -> Result<(u32, usize), TransportNotice> {
         use TransportNotice::*;
         if self.tracks.iter().any(|t| t.samples.is_empty()) {
@@ -1016,5 +1050,86 @@ impl Transport {
             t.playing = run;
         }
         self.reference = Some(0);
+    }
+}
+
+impl Transport {
+    pub(crate) fn playing(&self) -> [bool; 2] {
+        self.tracks.each_ref().map(|t| t.playing)
+    }
+
+    pub(crate) fn clock(&self, index: usize, rate: u32) -> Option<(u32, usize)> {
+        let t = &self.tracks[index];
+        let bpm = t.bpm();
+        if bpm == 0 {
+            return None;
+        }
+        let bar = u64::from(rate) * 240_000;
+        let phase = (t.cursor % bar + bar - t.cue() % bar) % bar;
+        Some((bpm, phase.div_ceil(u64::from(bpm)) as usize))
+    }
+
+    pub(crate) fn remaining(&self, i: usize) -> usize {
+        let t = &self.tracks[i];
+        (t.end() - t.cursor).div_ceil(t.step()) as usize
+    }
+
+    pub(crate) fn mix_remaining(&self, reference: usize) -> usize {
+        let left = self.remaining(reference);
+        if self.tracks[1 - reference].playing {
+            left.min(self.remaining(1 - reference))
+        } else {
+            left
+        }
+    }
+
+    pub(crate) fn queued(&self) -> bool {
+        self.launch.is_some()
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.launch = None;
+        self.reference = None;
+    }
+
+    pub(crate) fn prepare_entry(
+        &mut self,
+        incoming: usize,
+        rate: u32,
+    ) -> Result<(), TransportNotice> {
+        use TransportNotice::*;
+        if self.queued() {
+            return Err(PairBusy);
+        }
+        let t = &self.tracks[incoming];
+        let r = &self.tracks[1 - incoming];
+        if t.samples.is_empty() {
+            return Err(PairMissing);
+        }
+        if !r.playing {
+            return Err(StartFirst);
+        }
+        if t.bpm_milli == 0 || r.bpm_milli == 0 {
+            return Err(PairGrid);
+        }
+        let beat = u64::from(rate) * 60_000;
+        if t.playing {
+            if t.bpm() != r.bpm() {
+                return Err(MatchTempo);
+            }
+            if [r, t].iter().any(|d| d.end() - d.cursor < beat) {
+                return Err(PairShort);
+            }
+        } else {
+            let cue = t.launch_position(rate).ok_or(BadLaunchCue)?;
+            let target = r
+                .next_boundary(rate, LaunchTiming::Bar)
+                .ok_or([NoBarA, NoBarB][1 - incoming])?;
+            if t.end() - cue < beat || r.end() - target < beat {
+                return Err(PairShort);
+            }
+            self.arm([Deck::A, Deck::B][incoming], rate, LaunchTiming::Bar);
+        }
+        Ok(())
     }
 }
