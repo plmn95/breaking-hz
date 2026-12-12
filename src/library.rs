@@ -436,6 +436,23 @@ impl Library {
             if event::poll(wait)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if self.choosing()
+                            && matches!(
+                                key.code,
+                                KeyCode::Enter
+                                    | KeyCode::Up
+                                    | KeyCode::Down
+                                    | KeyCode::Left
+                                    | KeyCode::Right
+                            )
+                        {
+                            let current = terminal.size()?;
+                            if !Self::fits(area.width, area.height)
+                                || !Self::fits(current.width, current.height)
+                            {
+                                continue;
+                            }
+                        }
                         if self.key(key, rate, &mut commands) {
                             return Ok(());
                         }
@@ -580,6 +597,10 @@ impl Library {
                 _ => {}
             }
         }
+    }
+
+    fn fits(width: u16, height: u16) -> bool {
+        width >= 36 && height >= 12
     }
 
     // Never intercept Enter or arrows while another editor or Help owns them.
@@ -1437,7 +1458,7 @@ impl Library {
             return;
         }
         let area = frame.area();
-        if area.height < 12 || area.width < 36 {
+        if !Self::fits(area.width, area.height) {
             frame.render_widget(Paragraph::new("Resize to 36 × 12. Ctrl+C Quit"), area);
             return;
         }
@@ -1449,7 +1470,10 @@ impl Library {
                 stage: LoadStage::Decoding(_, Some(choice)),
             }) = &self.loading
         {
-            frame.render_widget(Paragraph::new(choice.lines(*deck, name, channels)), area);
+            frame.render_widget(
+                Paragraph::new(choice.lines(*deck, name, channels, rate)),
+                area,
+            );
             return;
         }
         if let Focus::Prep(view) = &self.focus {
@@ -2263,6 +2287,12 @@ mod tests {
             cue: Some(auto.anchor + auto.bar_seconds()),
             ..auto
         };
+        // A correction starting after this 48-second file changes no audio.
+        with_cue
+            .save_record(&path, &[0, 0, 0, 0, 0, 0, 0, 30, 60])
+            .unwrap();
+        assert!(install(&mut library, &mut engine, Deck::B, 8000));
+        assert!(library.tracks[1].as_ref().unwrap().prep == Some(with_cue));
         with_cue.save(&path).unwrap();
         assert!(install(&mut library, &mut engine, Deck::B, 8000));
         assert!(library.tracks[1].as_ref().unwrap().prep == Some(with_cue));

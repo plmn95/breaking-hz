@@ -20,12 +20,18 @@ pub(super) struct Choice {
     cue_off_grid: bool,
 }
 
+fn timing(p: Prep, rate: u32) -> String {
+    let seconds = Prep::frame(p.anchor, rate) as f64 / f64::from(rate);
+    format!("  {} BPM · Start {seconds:.6}s", format_bpm(p.bpm))
+}
+
 impl Choice {
     pub fn lines(
         &self,
         deck: Deck,
         name: &str,
         channels: [ChannelStatus; 2],
+        rate: u32,
     ) -> Vec<Line<'static>> {
         let marker = |source| if self.selected == source { ">" } else { " " };
         let drift = |changed| {
@@ -35,7 +41,6 @@ impl Choice {
                 "no drift edit"
             }
         };
-        let timing = |p: Prep| format!("  {} BPM · Start {:.5}s", format_bpm(p.bpm), p.anchor);
         let cue = match self.saved.cue {
             Some(t) if self.cue_off_grid => format!("  Cue {t:.3}s off grid"),
             Some(t) => format!("  Cue {t:.3}s only with Saved"),
@@ -45,7 +50,7 @@ impl Choice {
             format!("Deck {} · Choose grid    Ctrl+C Quit", deck_name(deck)).into(),
             name.to_owned().into(),
             format!("{} Automatic · {}", marker(Source::Automatic), self.bar).into(),
-            timing(self.automatic).into(),
+            timing(self.automatic, rate).into(),
             format!("  {} · No saved cue", drift(self.auto_drift)).into(),
             format!(
                 "{} Saved · {}",
@@ -57,7 +62,7 @@ impl Choice {
                 }
             )
             .into(),
-            timing(self.saved).into(),
+            timing(self.saved, rate).into(),
             cue.into(),
             "Automatic is for this load only".into(),
             "↑↓ Select   Enter Load   Esc Cancel".into(),
@@ -116,10 +121,26 @@ impl Timeline {
         })
     }
 
-    fn agrees(&self, saved: Prep, offsets: &[i32], rate: u32) -> bool {
-        self.prep.bpm == saved.bpm
-            && Prep::frame(self.prep.anchor, rate) == Prep::frame(saved.anchor, rate)
-            && pulse::correction(&self.offsets) == pulse::correction(offsets)
+    fn applied_curve(&self, rate: u32) -> Vec<i32> {
+        let mut curve = pulse::correction(&self.offsets).unwrap_or_default();
+        // Each eight-second interval uses the next knot. Beyond the last
+        // knot the resampler keeps the offset constant.
+        if let Some(audio) = &self.corrected {
+            curve.truncate(audio.len().div_ceil(rate as usize * 8) + 1);
+        }
+        while curve.len() > 1 && curve.last() == curve.get(curve.len() - 2) {
+            curve.pop();
+        }
+        if curve.len() == 1 {
+            curve.clear();
+        }
+        curve
+    }
+
+    fn agrees(&self, saved: &Self, rate: u32) -> bool {
+        self.prep.bpm == saved.prep.bpm
+            && Prep::frame(self.prep.anchor, rate) == Prep::frame(saved.prep.anchor, rate)
+            && self.applied_curve(rate) == saved.applied_curve(rate)
     }
 }
 
@@ -179,7 +200,7 @@ pub(super) fn prepare(
     }
     let mut temporary = false;
     if let (Some(auto), Some((stored, cue))) = (&automatic, &saved)
-        && !auto.agrees(stored.prep, &stored.offsets, rate)
+        && !auto.agrees(stored, rate)
     {
         let (reply, answer) = mpsc::channel();
         let choice = Choice {
@@ -192,7 +213,7 @@ pub(super) fn prepare(
             saved_drift: !stored.offsets.is_empty(),
             different_curves: auto.corrected.is_some()
                 && stored.corrected.is_some()
-                && pulse::correction(&auto.offsets) != pulse::correction(&stored.offsets),
+                && auto.applied_curve(rate) != stored.applied_curve(rate),
             cue_off_grid: *cue == LaunchCue::Incompatible,
         };
         let cancelled = || io::Error::other("Load cancelled");
@@ -265,29 +286,35 @@ mod tests {
             corrected: None,
             bar: "Auto 4/4",
         };
-        let shifted = [3, 18, 33, 48, 63];
-        assert!(auto.agrees(
-            Prep {
+        let mut saved = Timeline {
+            prep: Prep {
                 cue: Some(prep.anchor),
                 ..prep
             },
-            &shifted,
-            48000
-        ));
-        assert!(!auto.agrees(
-            Prep {
-                bpm: prep.bpm + 1,
-                ..prep
-            },
-            &shifted,
-            48000
-        ));
-        let near = Prep {
-            anchor: prep.anchor + 0.00003,
+            offsets: vec![3, 18, 33, 48, 63],
+            corrected: None,
+            bar: "Saved",
+        };
+        assert!(auto.agrees(&saved, 48000));
+        saved.prep.bpm += 1;
+        assert!(!auto.agrees(&saved, 48000));
+        saved.prep = prep;
+        saved.prep.anchor += 0.00003;
+        assert!(auto.agrees(&saved, 8000));
+        assert!(!auto.agrees(&saved, 48000));
+        saved.prep = prep;
+        saved.offsets = vec![0, 15, 31, 45, 60];
+        assert!(!auto.agrees(&saved, 48000));
+
+        let a = Prep {
+            anchor: 1.232010,
             ..prep
         };
-        assert!(auto.agrees(near, &shifted, 8000));
-        assert!(!auto.agrees(near, &shifted, 48000));
-        assert!(!auto.agrees(prep, &[0, 15, 31, 45, 60], 48000));
+        let b = Prep {
+            anchor: 1.232011,
+            ..prep
+        };
+        assert_ne!(timing(a, 48000), timing(b, 48000));
+        assert_eq!(timing(a, 8000), timing(b, 8000));
     }
 }
