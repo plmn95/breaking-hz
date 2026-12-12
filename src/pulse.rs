@@ -126,9 +126,9 @@ pub fn detect(samples: &[Stereo], rate: u32) -> Option<(u32, f64, Vec<i32>)> {
 }
 
 // Only correct sustained drift. Stable tracks bypass resampling entirely.
-pub fn stabilize(samples: &mut Vec<Stereo>, rate: u32, offsets: &[i32]) -> bool {
+pub fn correction(offsets: &[i32]) -> Option<Vec<i32>> {
     if offsets.len() < 5 || offsets.last().unwrap().abs_diff(offsets[0]) < 50 {
-        return false;
+        return None;
     }
     let mut curve = offsets.to_vec();
     for (i, w) in offsets.windows(3).enumerate() {
@@ -136,6 +136,15 @@ pub fn stabilize(samples: &mut Vec<Stereo>, rate: u32, offsets: &[i32]) -> bool 
         values.sort();
         curve[i + 1] = values[1];
     }
+    let origin = curve[0];
+    for point in &mut curve {
+        *point -= origin;
+    }
+    Some(curve)
+}
+
+pub fn stabilize(samples: &[Stereo], rate: u32, offsets: &[i32]) -> Option<Vec<Stereo>> {
+    let curve = correction(offsets)?;
     let stride = rate as usize * 8;
     let mut output = Vec::with_capacity(samples.len());
     for (i, points) in curve.windows(2).enumerate() {
@@ -163,8 +172,7 @@ pub fn stabilize(samples: &mut Vec<Stereo>, rate: u32, offsets: &[i32]) -> bool 
             + i64::from(curve.last().unwrap() - curve[0]) * i64::from(rate) / 1000;
         output.extend_from_slice(&samples[(consumed as usize).min(samples.len())..]);
     }
-    *samples = output;
-    true
+    Some(output)
 }
 
 // Score the four possible bar starts separately from the kick tempo.
@@ -369,7 +377,7 @@ fn automatic_grid_needs_a_recurring_pulse() {
     let (bpm, phase, offsets) = detect(&audio, 8000).unwrap();
     assert!(bpm.abs_diff(125350) < 100);
     assert!(phase.min(60000. / bpm as f64 - phase) < 0.012);
-    assert!(!stabilize(&mut audio.clone(), 8000, &offsets));
+    assert!(stabilize(&audio, 8000, &offsets).is_none());
     assert!(detect(&vec![[0.; 2]; audio.len()], 8000).is_none());
     let mut conflicting = crate::tempo::rhythm(8000, 40, 120.);
     conflicting.extend(crate::tempo::rhythm(8000, 40, 130.));
@@ -380,6 +388,6 @@ fn automatic_grid_needs_a_recurring_pulse() {
 fn sustained_drift_is_corrected_on_both_channels() {
     let mut samples = vec![[0.; 2]; 8000 * 33];
     samples[8000 * 24 + 480] = [1., -1.];
-    assert!(stabilize(&mut samples, 8000, &[0, 20, 40, 60, 80]));
+    let samples = stabilize(&samples, 8000, &[0, 20, 40, 60, 80]).unwrap();
     assert_eq!(samples[8000 * 24], [1., -1.]);
 }

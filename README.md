@@ -170,9 +170,31 @@ sustained drift in memory. This can slightly change speed and pitch.
 Check the click early and late and use **0** to correct the bar rotation.
 Automatic grids stay in memory until you edit or save them.
 
-Existing manual records take priority and play on the original timeline.
-Edits made on drift-corrected audio save the correction with the grid and
-cue so reloads reproduce that timeline. No WAV data is written.
+### Choose a grid at load time
+
+Every load checks the original WAV for timing in the background. If the
+detected tempo, Grid Start frame and drift correction agree with Saved,
+the saved cue carries over automatically. If detection is unreliable, the
+player uses Saved when available or leaves the grid unset for manual Prep.
+
+When the timelines differ, compare **Automatic** and **Saved** before
+loading. Use the arrows to select, **Enter** to load or **Esc** to cancel.
+The other deck keeps playing. Volume and low EQ keys still work. If you
+opened Search, Help or Prep during detection, finish there first.
+
+- **Automatic** is selected by default and applies only to this load.
+  Launch Cue starts unset, so launches use the detected Grid Start.
+  Prep edits stay in memory until you press **Y** in Prep to replace the
+  saved grid, drift correction and cue. This also clears the old cue if
+  you haven't set a new one. Autosave resumes after a successful save.
+- **Saved** restores the previous grid and cue. Older records use the
+  original audio. Records with drift correction apply that correction once.
+
+Reload if the record changed elsewhere. If it is unreadable, the player
+leaves it untouched. Check the file and permissions, then reload before
+saving. No WAV data is written.
+
+### Review tempo and save Prep
 
 Short tracks, weak pulses or competing tempos can leave the grid unset.
 A separate estimate across up to six excerpts may suggest 60–200 BPM.
@@ -200,8 +222,8 @@ to skip it. For a beatless intro, anchor the grid on the first clear
 downbeat. Cue selection and the metronome start at that anchor. Check the
 click against the music near Grid Start and again late in the track.
 
-Edits save automatically. The record follows identical WAV contents across
-names, decks, and restarts. On macOS, records are under
+Except for temporary Automatic choices, edits save automatically. The
+record follows identical WAV contents across names, decks, and restarts. On macOS, records are under
 `~/Library/Application Support/breaking-hz/prep`. On Linux, they are under
 `$XDG_STATE_HOME/breaking-hz/prep` or `~/.local/state/breaking-hz/prep`.
 If a save fails, check that the state directory is writable and press Y
@@ -268,6 +290,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
 cargo test --locked
+cargo test --locked --all-targets
 ```
 
 The offline suite compares both demo sources against eight bars of mixed
@@ -282,6 +305,8 @@ prep tests also cover the compact view, cue restoration after reload at a
 different device rate, and metronome timing early and late. Generated fixtures also check kick
 phase against offbeat bass, automatic bar selection, drift correction,
 beat queues, pause, waveform markers, graphics cleanup and hangup detection.
+Grid choice tests cover both timelines, cancellation during playback,
+keyboard focus, cue retention and stale saves.
 The Linux and macOS pull-request jobs build the app and run the suite without
 an audio device.
 

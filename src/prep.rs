@@ -54,6 +54,7 @@ impl Prep {
         })
     }
 
+    #[cfg(test)]
     pub fn read(path: &Path) -> io::Result<Option<Self>> {
         Ok(Self::read_record(path)?.map(|(prep, _)| prep))
     }
