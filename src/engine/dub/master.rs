@@ -60,7 +60,7 @@ impl Master {
         super::slide(&mut self.gain, 1., step * 0.25);
     }
 
-    pub fn process(&mut self, mut mix: Stereo, dry_power: f32, gate: f32) -> Stereo {
+    pub fn process(&mut self, mut mix: Stereo, dry_power: f32) -> Stereo {
         // Compare summed audio (including returns) to the incoherent dry sum.
         // On solo these powers agree. Ignore low-level tails and background noise.
         let power = mix[0] * mix[0] + mix[1] * mix[1];
@@ -78,7 +78,7 @@ impl Master {
         };
         lp(&mut self.gain, target, speed);
         for sample in &mut mix {
-            let x = *sample * self.gain * gate * 0.55;
+            let x = *sample * self.gain * 0.55;
             *sample = if x.abs() <= 0.8 {
                 x
             } else {

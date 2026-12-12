@@ -116,7 +116,7 @@ fn paired_keys_and_compact_scene() {
     let held = p.faders();
     assert!(held.iter().all(|&x| x > 0 && x < 100));
     p.tap(KeyCode::Left);
-    assert!(p.render()[5].contains("Finish → A"));
+    assert!(p.render()[5].contains("Hold → A"));
     p.tap(KeyCode::Right);
     p.tap(KeyCode::Down);
     p.tap(Char('4'));
@@ -324,6 +324,15 @@ fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
             .collect();
         assert!(rows.iter().any(|r| r.contains("Scatter")));
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("Enter Smart") && r.contains("L Loop"))
+        );
+        assert!(rows.iter().any(|r| r.contains("J Journey")));
+        assert!(rows.iter().any(|r| r.contains("K Quick")));
+        if w >= 72 {
+            assert!(rows.iter().any(|r| r.contains("K Quick  J Journey")));
+        }
         let bottom = rows.last().unwrap();
         assert!(
             bottom.contains("M -0.0dB") && bottom.contains('▮'),
@@ -379,4 +388,68 @@ fn master_key_and_keep_queue_in_compact_mode() {
     assert!(p.render()[7].contains("Keep queued"));
     p.advance(BEAT);
     assert!(p.render()[7].contains("Kept"));
+}
+
+#[test]
+fn live_plans_loop_and_reset_at_minimum_size() {
+    let mut p = Pair::new();
+    p.tap(Char(' '));
+    p.tap(KeyCode::Enter);
+    let lines = p.render();
+    assert!(lines[5].contains("Smart → B Smooth"));
+    assert!(lines[10].contains("K Quick  H Hold  L Loop"));
+    assert!(lines[7].contains("X Echo On"));
+    p.tap(Char('x'));
+    assert!(p.render()[7].contains("X Echo Off"));
+    p.tap(KeyCode::Enter);
+    assert!(p.render()[5].contains("Smart → B"));
+    assert!(p.render()[10].contains("Already set  K Quick"));
+    p.advance(BEAT);
+    p.tap(Char('h'));
+    p.tap(KeyCode::Left);
+    let lines = p.render();
+    assert!(lines[5].contains("Hold → A · Tip Smooth"));
+    assert!(lines[10].contains("Enter Finish  ← A  B →  L Loop"));
+    p.tap(Char('j'));
+    assert!(p.render()[5].contains("Journey → A"));
+    p.tap(Char('k'));
+    assert!(p.render()[5].contains("Quick → A"));
+    p.tap(Char('l'));
+    assert!(p.render()[5].contains("Armed"));
+    p.tap(Char('h'));
+    assert!(p.render()[5].contains("Hold → A"));
+    p.tap(Char('l'));
+    p.advance(8 * BEAT);
+    assert!(p.render()[5].contains("Repeat"));
+    assert!(p.render()[10].contains("Locked"));
+    assert!(p.render()[8].contains("REPLAYING TWO BARS"));
+    p.tap(Char(' '));
+    p.advance(100);
+    let paused = p.engine.track_positions();
+    p.advance(BEAT);
+    assert_eq!(
+        p.engine.track_positions().map(|d| d.cursor),
+        paused.map(|d| d.cursor)
+    );
+    p.tap(Char(' '));
+    p.tap(KeyCode::Enter);
+    assert!(p.render()[5].contains("Release+Smart"));
+    p.advance(7 * BEAT);
+    assert!(p.render()[5].contains("Smart → A"));
+    p.tap(Char('l'));
+    p.advance(4 * BEAT);
+    assert!(p.render()[5].contains("Repeat"));
+    p.tap(KeyCode::Esc);
+    p.tap(Char('l'));
+    p.advance(7 * BEAT);
+    assert!(p.render()[5].contains("Armed"));
+    p.advance(6 * BEAT);
+    assert!(p.render()[5].contains("Repeat"));
+    p.tap(Char('t'));
+    p.advance(100);
+    p.tap(Char('t'));
+    p.tap(Char('l'));
+    p.tap(Char(' '));
+    p.advance(4 * BEAT);
+    assert!(p.render()[5].contains("Armed"));
 }

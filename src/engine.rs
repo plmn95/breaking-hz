@@ -71,6 +71,10 @@ impl RollSlice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     DubToggle,
+    Transition(Pace),
+    Hold,
+    LoopMix,
+    AutoEcho,
     SmartMaster,
     Playground,
     Throw(Gesture),
@@ -259,7 +263,7 @@ impl Snapshot {
 }
 
 pub(crate) mod dub;
-pub use dub::Gesture;
+pub use dub::{Gesture, Pace};
 pub struct Engine {
     dub: Option<Box<dub::Dub>>,
     spare: Option<Box<dub::Dub>>,
@@ -337,15 +341,22 @@ impl Engine {
     }
     pub fn channel_status(&self) -> [ChannelStatus; 2] {
         if let Some(d) = &self.dub {
-            return d.status;
+            let mut status = d.status;
+            if d.running && d.history.active() {
+                let levels = d.history.meters(d.frame).1;
+                for i in 0..2 {
+                    status[i].level = levels[i];
+                }
+            }
+            return status;
         }
         std::array::from_fn(|index| self.channels[index].status())
     }
 
     pub fn track_positions(&self) -> [TrackPosition; 2] {
-        self.local
-            .as_ref()
-            .map_or_else(Default::default, Transport::positions)
+        self.local.as_ref().map_or_else(Default::default, |tr| {
+            tr.positions_behind(self.dub.as_ref().map_or(0, |d| d.history.behind()))
+        })
     }
 
     pub fn launch_wait(&self) -> u64 {
@@ -451,6 +462,7 @@ impl Engine {
                     Ok((tempo, end)) => {
                         let mut d = self.spare.take().unwrap();
                         d.begin(tempo, end, tr.levels());
+                        d.suggest(tr);
                         self.dub = Some(d);
                     }
                     Err(reason) => tr.notice = Some(reason),
@@ -473,12 +485,29 @@ impl Engine {
                         self.local.as_mut().unwrap().dub_play(true);
                     }
                 }
+                Command::Clear => {
+                    d.clear();
+                    d.suggest(self.local.as_ref().unwrap());
+                }
+                Command::LoopMix => d.loop_mix(),
+                Command::Transition(pace) => d.commit(self.local.as_ref().unwrap(), pace),
+                _ if d.history.active() => return,
+                Command::Hold => {
+                    d.hold();
+                    d.suggest(self.local.as_ref().unwrap());
+                }
                 Command::Throw(kind) => d.trigger(kind),
                 Command::Keep => d.keep(),
-                Command::Clear => d.clear(),
+                Command::AutoEcho => d.auto_echo = !d.auto_echo,
                 Command::SmartMaster => d.toggle_master(),
-                Command::Blend => d.finish_or_open(self.local.as_ref().unwrap()),
-                Command::Steer(b) => d.steer(b),
+                Command::Blend => {
+                    d.history.disarm();
+                    d.finish_or_open(self.local.as_ref().unwrap());
+                }
+                Command::Steer(b) => {
+                    d.steer(b);
+                    d.suggest(self.local.as_ref().unwrap());
+                }
                 Command::Highs(b) => d.highs(b),
                 Command::SwapBass => d.swap(),
                 Command::Fader(deck, step) => step.apply(&mut d.trims[deck as usize * 2]),

@@ -620,6 +620,9 @@ impl Transport {
     }
 
     pub(crate) fn positions(&self) -> [TrackPosition; 2] {
+        self.positions_behind(0)
+    }
+    pub(crate) fn positions_behind(&self, behind: usize) -> [TrackPosition; 2] {
         let reference =
             self.reference
                 .or_else(|| match self.tracks.each_ref().map(|track| track.playing) {
@@ -630,9 +633,10 @@ impl Transport {
         std::array::from_fn(|index| {
             let track = &self.tracks[index];
             let armed = self.launch.is_some_and(|(incoming, _)| incoming == index);
+            let cursor = track.cursor.saturating_sub(behind as u64 * track.step());
             TrackPosition {
-                cursor: (track.cursor / track.denominator()) as usize,
-                fractional_frame: ((track.cursor % track.denominator()) * 256 / track.denominator())
+                cursor: (cursor / track.denominator()) as usize,
+                fractional_frame: ((cursor % track.denominator()) * 256 / track.denominator())
                     as u8,
                 bpm_milli: if armed {
                     self.tracks[1 - index].bpm()
@@ -941,6 +945,15 @@ impl Transport {
 impl Transport {
     pub(crate) fn levels(&self) -> [f32; 2] {
         self.tracks.each_ref().map(|t| t.profile.level)
+    }
+    pub(crate) fn changes(&self, ahead: usize, beat: f64) -> [[f32; 3]; 2] {
+        self.tracks.each_ref().map(|t| {
+            let speed = t.step() as f64 / t.denominator() as f64;
+            t.profile.band_changes(
+                t.cursor as f64 / t.denominator() as f64 + ahead as f64 * speed,
+                beat * speed,
+            )
+        })
     }
     pub(crate) fn incoming_drop(&self, target_b: bool, ahead: usize, rate: u32) -> bool {
         let t = &self.tracks[usize::from(target_b)];

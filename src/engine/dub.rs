@@ -1,6 +1,9 @@
 //! Paired transport, three-band crossfade and a one-beat sampler.
 //! Buffers are reserved for the slowest legal tempo before starting the stream.
+mod history;
 mod master;
+mod transition;
+pub use transition::Pace;
 mod space;
 use super::*;
 
@@ -27,6 +30,13 @@ impl Fragment {
     }
 }
 
+fn beats_left(frames: usize, beat: f64) -> u8 {
+    if frames == 0 {
+        0
+    } else {
+        1 + ((frames - 1) as f64 / beat) as u8
+    }
+}
 fn ramp(start: f64, end: f64, t: f64) -> f32 {
     let x = ((t - start) / (end - start)).clamp(0., 1.) as f32;
     x * x * (3. - 2. * x)
@@ -70,6 +80,7 @@ struct Move {
     duration: usize,
     from: f32,
     to: f32,
+    finish: Option<(usize, usize)>,
 }
 #[derive(Default)]
 struct Blend {
@@ -83,13 +94,14 @@ struct Blend {
     high: f32,
 }
 impl Blend {
-    fn schedule(&mut self, band: usize, start: usize, duration: usize, to: f32) {
-        self.moves[band] = Some(Move {
+    fn schedule(&mut self, band: usize, start: usize, duration: usize, to: f32) -> &mut Move {
+        self.moves[band].insert(Move {
             start,
             duration,
             from: self.bands[band],
             to,
-        });
+            finish: None,
+        })
     }
     fn advance(&mut self, frame: usize) {
         for i in 0..3 {
@@ -98,7 +110,11 @@ impl Blend {
             {
                 if frame - m.start >= m.duration {
                     self.bands[i] = m.to;
-                    self.moves[i] = None;
+                    if let Some((resume, exit)) = m.finish {
+                        self.schedule(i, resume, exit - resume, f32::from(self.target_b));
+                    } else {
+                        self.moves[i] = None;
+                    }
                 } else {
                     self.bands[i] = m.from
                         + (m.to - m.from) * ramp(0., m.duration as f64, (frame - m.start) as f64);
@@ -121,6 +137,13 @@ impl Blend {
 }
 pub(super) struct Dub {
     pub exiting: bool,
+    pub(super) history: history::History,
+    plan: Option<transition::Plan>,
+    last_enter: Option<usize>,
+    pub auto_echo: bool,
+    throw_level: f32,
+    throw_deck: usize,
+    suggestion: Option<transition::Plan>,
     master: master::Master,
     impact: Option<usize>,
     repeat: Vec<Stereo>,
@@ -189,6 +212,13 @@ impl Dub {
         let n = beat.ceil() as usize + 2;
         Self {
             exiting: false,
+            history: history::History::new(8 * n, rate),
+            plan: None,
+            last_enter: None,
+            auto_echo: true,
+            throw_level: 0.,
+            throw_deck: 0,
+            suggestion: None,
             master: master::Master::new(rate as f32, [0.; 2]),
             impact: None,
             repeat: vec![[0.; 2]; 4 * n.div_ceil(4)],
@@ -308,6 +338,7 @@ impl Dub {
         self.len = 0;
         self.trace = 0;
         self.pulse = 0.;
+        self.throw_level = 0.;
         self.empty = false;
         self.until = 0;
     }
@@ -315,6 +346,10 @@ impl Dub {
         self.after_clear = None;
         self.wipe();
         self.tape.reset();
+        self.history.clear(0, false);
+        self.last_enter = None;
+        self.plan = None;
+        self.suggestion = None;
         self.frame = 0;
         self.tick = 0;
         self.boundary = self.beat.round() as usize;
@@ -334,6 +369,7 @@ impl Dub {
         self.gate = 0.;
     }
     pub fn clear(&mut self) {
+        self.history.clear(self.frame, self.gate > 0.);
         self.after_clear = None;
         self.cancel_blend();
         if self.running && self.gate > 0. {
@@ -498,6 +534,7 @@ impl Dub {
         self.repeat[self.repeat_start + offset % n].map(|x| x * gain * self.repeat_gain)
     }
     pub fn blend(&mut self) {
+        self.plan = None;
         let start = self.bar_ahead(1);
         let bar = (4. * self.beat).round() as usize;
         let b = &mut self.blend;
@@ -516,11 +553,8 @@ impl Dub {
             b.high = if b.target_b { 0.85 } else { 0.15 };
             b.schedule(2, start, bar, b.high);
         } else {
-            b.finish = true;
-            self.frozen = false;
-            self.candidate_audible = false;
-            self.candidate.len = 0;
-            self.candidate.peaks.fill(0);
+            self.start_finish();
+            let b = &mut self.blend;
             let to = if b.target_b { 1. } else { 0. };
             for i in 0..3 {
                 b.schedule(i, start, bar * 2, to);
@@ -564,6 +598,7 @@ impl Dub {
         );
     }
     pub fn cancel_blend(&mut self) {
+        self.plan = None;
         self.cancel_repeat = true;
         self.blend.stop();
     }
@@ -586,7 +621,7 @@ impl Dub {
             | bands[2] << 16
             | (b.open as u64) << 24
             | (b.finish as u64) << 25
-            | ((if b.open { b.target_b } else { b.bands[1] < 0.5 }) as u64) << 26
+            | (self.destination() as u64) << 26
             | (b.moves[0].is_some() as u64) << 28
             | (self.master.enabled as u64) << 29
             | ((self.impact.is_some() && !self.cancel_repeat) as u64) << 30
@@ -601,8 +636,11 @@ impl Dub {
             }
             out.revision.store(self.revision, Release);
         }
+        out.timeline.store(self.timeline(), Release);
         out.meters.store(
-            if self.running {
+            if self.running && self.history.active() {
+                self.history.meters(self.frame).0
+            } else if self.running {
                 self.master.snapshot()
             } else {
                 0
@@ -643,9 +681,10 @@ impl Dub {
             }
         }
         if self.candidate.len > 0 && self.blend.finish && !self.frozen {
-            // Mark this complete beat as frozen until the handoff resolves.
-            self.frozen = self.candidate_audible;
+            self.frozen = self.candidate_audible && self.candidate.len == self.written;
             if !self.frozen {
+                self.candidate_audible = false;
+                self.candidate.peaks.fill(0);
                 self.candidate.len = 0;
             }
         }
@@ -729,7 +768,9 @@ impl Dub {
     pub fn next(&mut self, tr: &mut Transport, rate: u32, meter_decay: f32) -> Stereo {
         let step = 1. / (self.rate * 0.008);
         slide(&mut self.gate, if self.running { 1. } else { 0. }, step);
-        self.gate = self.gate.min((self.end - self.frame) as f32 * step);
+        if !self.history.active() {
+            self.gate = self.gate.min((self.end - self.frame) as f32 * step);
+        }
         if self.gate == 0. {
             self.master.meters = [0.; 7];
             self.fx = 0.;
@@ -742,17 +783,32 @@ impl Dub {
             tr.dub_play(false);
             return [0.; 2];
         }
+        if self.history.active() {
+            return self.replay(tr);
+        }
         if self.frame >= self.boundary {
             self.on_beat();
+            if self.tick.is_multiple_of(4) {
+                if self.plan.is_some() {
+                    self.trade_mids();
+                } else {
+                    self.suggest(tr);
+                }
+            }
         }
         let finishing = self.blend.finish;
         self.blend.advance(self.frame);
         if finishing && !self.blend.finish {
+            self.plan = None;
+            self.suggest(tr);
             self.impact = None;
             // A kept Ghost must survive replacement of the outgoing memory.
             if self.kind == Gesture::Ghost && !self.ghost_in_saved && self.len > 0 {
                 std::mem::swap(&mut self.saved, &mut self.ghost.audio);
                 self.ghost_in_saved = true;
+            }
+            if !self.frozen {
+                self.candidate.len = 0;
             }
             std::mem::swap(&mut self.ghost, &mut self.candidate);
             self.ghost_missing = false;
@@ -765,6 +821,14 @@ impl Dub {
         // The displayed segments use square-root compression.
         self.master.update(meter_decay * meter_decay);
         let mut bed = [0.; 2];
+        let throw = self.echo_throw();
+        // During the fade-out a new steering command can reverse the
+        // destination. Keep the retiring send and attenuation on its source.
+        if throw > 0. {
+            self.throw_deck = usize::from(!self.blend.target_b);
+        }
+        slide(&mut self.throw_level, throw, step);
+        let mut echo_send = [0.; 2];
         let mut outgoing = [0.; 2];
         let mut dry_power = 0.;
         for i in 0..2 {
@@ -778,11 +842,16 @@ impl Dub {
                 let bass = lp(&mut self.bass[i][c], x, self.alpha[0]);
                 let body = lp(&mut self.upper[i][c], x, self.crossover);
                 let gain = self.smoothed[i * 2] * self.master.gains[i];
-                let bands = [
+                let mut bands = [
                     lo * self.smoothed[i * 2 + 1] * bass,
                     mid * (body - bass),
                     hi * (x - body),
                 ];
+                if i == self.throw_deck && self.throw_level > 0. {
+                    echo_send[c] = gain * self.throw_level * (bands[1] + 0.25 * bands[2]);
+                    bands[1] *= 1. - 0.58 * self.throw_level;
+                    bands[2] *= 1. - 0.75 * self.throw_level;
+                }
                 for (j, v) in bands.iter().enumerate() {
                     let meter = &mut self.master.meters[i * 3 + j];
                     *meter = meter.max((gain * v).abs());
@@ -802,10 +871,10 @@ impl Dub {
                     && !self.frozen
                 {
                     self.candidate_audible |= sample.abs() > 1e-7;
-                    self.candidate.audio[self.written][c] = 0.77 * sample;
+                    self.candidate.audio[self.candidate.len][c] = 0.77 * sample;
                     self.candidate.peaks[col] =
                         self.candidate.peaks[col].max((sample.abs() * 308.) as u8);
-                    self.candidate.len = self.written + 1;
+                    self.candidate.len += usize::from(c == 1);
                 }
             }
             self.peak[i] = (self.peak[i] * meter_decay).max(peak);
@@ -862,7 +931,7 @@ impl Dub {
                 answer[c],
                 if self.launch.is_none() { step } else { 2. },
             );
-            send[c] = self.pulse * filtered[c] * 1.3 + self.reply[c] * 0.83;
+            send[c] = self.pulse * filtered[c] * 1.3 + self.reply[c] * 0.83 + echo_send[c] * 2.2;
         }
         self.pulse = (self.pulse - 1. / (self.rate * 0.36)).max(0.);
         let tail = self.tape.process(send, key);
@@ -874,7 +943,10 @@ impl Dub {
             self.fx = self.fx.max(fx.abs());
             mix[c] = bed[c] + fx;
         }
-        let result = self.master.process(mix, dry_power, self.gate);
+        let result = self.master.process(mix, dry_power);
+        let result = self
+            .history
+            .record(self.frame, result, self.gate, &self.master, &self.status);
         self.frame += 1;
         if self.frame >= self.end {
             self.running = false;

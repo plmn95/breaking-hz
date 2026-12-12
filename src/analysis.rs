@@ -17,23 +17,28 @@ impl Analyzed {
 pub(crate) struct Profile {
     pub level: f32,
     stride: usize,
-    energy: Vec<[f64; 2]>,
+    energy: Vec<[f64; 4]>,
 }
 
 impl Profile {
     fn new(samples: &[Stereo], rate: u32) -> Self {
         let stride = (rate as usize / 200).max(1);
         let mut energy = Vec::with_capacity(samples.len() / stride + 1);
-        let mut sum = [0.; 2];
+        let mut sum = [0.; 4];
+        let mut body = [0.; 2];
+        let upper = 1. - (-std::f32::consts::TAU * 3000. / rate as f32).exp();
         energy.push(sum);
         let mut low = [0.; 2];
         let alpha = 1. - (-std::f32::consts::TAU * 150. / rate as f32).exp();
         for block in samples.chunks_exact(stride) {
             for frame in block {
-                for (y, &x) in low.iter_mut().zip(frame) {
+                for ((y, z), &x) in low.iter_mut().zip(&mut body).zip(frame) {
+                    *z += upper * (x - *z);
                     *y += alpha * (x - *y);
                     sum[0] += f64::from(x * x);
                     sum[1] += f64::from(*y * *y);
+                    sum[2] += f64::from((*z - *y).powi(2));
+                    sum[3] += f64::from((x - *z).powi(2));
                 }
             }
             energy.push(sum);
@@ -57,6 +62,62 @@ impl Profile {
             stride,
             energy,
         }
+    }
+
+    pub fn band_changes(&self, frame: f64, beat: f64) -> [f32; 3] {
+        let index = |offset: f64| ((frame + offset * beat) / self.stride as f64).round() as usize;
+        if self.stride == 0 || frame < 4. * beat || index(8.) >= self.energy.len() {
+            return [0.; 3];
+        }
+        let power = |offset: f64, length: f64| -> [f64; 3] {
+            let (a, b) = (index(offset), index(offset + length));
+            let samples = (2 * self.stride * (b - a).max(1)) as f64;
+            std::array::from_fn(|k| (self.energy[b][k + 1] - self.energy[a][k + 1]) / samples)
+        };
+        let half_bars = |start, end| {
+            let mut min = [f64::MAX; 3];
+            let mut max = [0f64; 3];
+            for h in start..end {
+                for (i, p) in power(f64::from(h) * 2., 2.).into_iter().enumerate() {
+                    min[i] = min[i].min(p);
+                    max[i] = max[i].max(p);
+                }
+            }
+            (min, max)
+        };
+        let (before, old_peak) = half_bars(if frame >= 8. * beat { -4 } else { -2 }, 0);
+        let (after, new_peak) = half_bars(0, 4);
+        let lift = |a: f64, b: f64| ((a - 1.5 * b).max(0.) / (a + b + 0.0004)) as f32;
+        let mut change: [f32; 3] =
+            std::array::from_fn(|i| lift(after[i], old_peak[i]) - lift(before[i], new_peak[i]));
+        if frame < 8. * beat {
+            return change;
+        }
+
+        let attacks = |start: f64| {
+            let mut bass = [0.; 8];
+            let mut treble = [[0.; 4]; 2];
+            for (j, p) in bass.iter_mut().enumerate() {
+                let [low, _, high] = power(start + j as f64, 0.25);
+                *p = low;
+                treble[j % 2][j / 2] = high;
+            }
+            (bass, treble)
+        };
+        let (low, high) = attacks(-8.);
+        let (next_low, next_high) = attacks(0.);
+        let level = f64::from(self.level).powi(2).max(0.001);
+        let bass = majority_contrast(low, next_low, level * 0.18);
+        if bass.abs() > 0.4 && bass.abs() > change[0].abs() {
+            change[0] = bass;
+        }
+        for i in 0..2 {
+            let top = majority_contrast(high[i], next_high[i], level * 0.009);
+            if top.abs() > 0.4 && top.abs() > change[2].abs() {
+                change[2] = top;
+            }
+        }
+        change
     }
 
     pub fn drop_at(&self, frame: f64, beat: f64) -> bool {
@@ -99,4 +160,17 @@ fn single_hit_spilling_into_second_beat_is_not_a_drop() {
             length == 4800
         );
     }
+}
+
+fn majority_contrast<const N: usize>(mut before: [f64; N], mut after: [f64; N], floor: f64) -> f32 {
+    before.sort_unstable_by(f64::total_cmp);
+    after.sort_unstable_by(f64::total_cmp);
+    let half = N / 2;
+    let rise = |loud: [f64; N], quiet: [f64; N]| {
+        let a = loud[half - 1];
+        let b = quiet[half];
+        let support = loud.iter().filter(|&&p| p >= a * 0.5).count();
+        (a - 1.6 * b).max(0.) / (a + b + floor) * support as f64 / N as f64
+    };
+    (rise(after, before) - rise(before, after)) as f32
 }
