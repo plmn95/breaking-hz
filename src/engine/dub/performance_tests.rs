@@ -440,3 +440,52 @@ fn releasing_at_a_beat_boundary_preserves_eight_beats_of_recall() {
     peak(&mut e, 2);
     assert!(e.dub.as_ref().unwrap().figure.is_none());
 }
+
+#[test]
+fn sweep_follows_only_the_outgoing_deck_and_releases_on_cancel() {
+    for dest in 0..2 {
+        for theft in [false, true] {
+            let mut e = gap_pair(dest, theft);
+            peak(&mut e, 7 * BEAT + BEAT / 2);
+            let depth = |e: &Engine| e.dub.as_ref().unwrap().sweeps.map(|s| s.depth);
+            let before = depth(&e);
+            assert_eq!(before[dest], 0.);
+            let active = before[1 - dest];
+            assert!(if theft { active > 0.7 } else { active < -0.8 });
+            e.command(Command::Blend);
+            peak(&mut e, 1);
+            assert!((active - depth(&e)[1 - dest]).abs() < 0.02);
+            peak(&mut e, BEAT / 10);
+            assert_eq!(depth(&e), [0.; 2]);
+        }
+    }
+}
+
+#[test]
+fn sweep_removes_the_intended_band_at_device_rates() {
+    for rate in [8000., 44100., 48000.] {
+        for depth in [-0.88, 0.78] {
+            let mut sweep = automatic::Sweep::default();
+            let mut power = [0.; 2];
+            for n in 0..rate as usize / 4 {
+                let t = std::f32::consts::TAU * n as f32 / rate;
+                let output = sweep.apply(
+                    [(60. * t).sin(), (3000. * t).sin()],
+                    depth,
+                    rate,
+                    1. / (rate * 0.008),
+                );
+                if n >= rate as usize / 8 {
+                    for (sum, sample) in power.iter_mut().zip(output) {
+                        *sum += sample * sample;
+                    }
+                }
+            }
+            let pass = usize::from(depth > 0.);
+            assert!(
+                power[pass] > rate * 0.04 && power[1 - pass] < power[pass] * 0.3,
+                "rate {rate}, depth {depth}, power {power:?}"
+            );
+        }
+    }
+}

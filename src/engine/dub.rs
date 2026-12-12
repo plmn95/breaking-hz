@@ -127,6 +127,7 @@ pub(super) struct Dub {
     master: master::Master,
     auto_finish: bool,
     plan: Option<Plan>,
+    sweeps: [automatic::Sweep; 2],
     figure: Option<Figure>,
     theft_cutoff: f32,
     impact: Option<usize>,
@@ -199,6 +200,7 @@ impl Dub {
             master: master::Master::new(rate as f32, [0.; 2]),
             auto_finish: false,
             plan: None,
+            sweeps: Default::default(),
             figure: None,
             theft_cutoff: 1. - (-std::f32::consts::TAU * 1300. / rate as f32).exp(),
             impact: None,
@@ -324,6 +326,7 @@ impl Dub {
         self.until = 0;
     }
     fn reset(&mut self) {
+        self.sweeps = Default::default();
         self.after_clear = None;
         self.wipe();
         self.tape.reset();
@@ -825,8 +828,15 @@ impl Dub {
                 .blend
                 .bands
                 .map(|p| if i == 0 { (1. - p).sqrt() } else { p.sqrt() });
-            for c in 0..2 {
-                let x = tracks[i][c];
+            let target = if i == usize::from(!self.blend.target_b) && !self.clearing {
+                self.plan
+                    .as_ref()
+                    .map_or(0., |p| p.sweep(self.frame, self.beat))
+            } else {
+                0.
+            };
+            let filtered = self.sweeps[i].apply(tracks[i], target, self.rate, step);
+            for (c, x) in filtered.into_iter().enumerate() {
                 let bass = lp(&mut self.bass[i][c], x, self.alpha[0]);
                 let body = lp(&mut self.upper[i][c], x, self.crossover);
                 let gain = self.smoothed[i * 2] * self.master.gains[i];

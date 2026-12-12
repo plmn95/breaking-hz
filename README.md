@@ -176,15 +176,19 @@ accent and the following bar for the landing.
 - **Drop** takes priority for a sharp onset followed by two stronger beats.
   Two tapered sixteenth-note repeats lead into the bass change. The loudest
   of four recent slices supplies both repeats.
-- **Dub Exchange** sends an outgoing accent into a broad dip in the
-  incoming track. Listen for a warm, syncopated echo that ducks under
+- **Dub Exchange** rolls off the outgoing highs and echoes an
+  accent into a broad dip in the incoming track. Listen for a warm, syncopated echo that ducks under
   the music and trails away.
-- **Rhythm Theft** plays two short, high-passed taps in a gap between
-  active highs. Both gestures sample the outgoing deck after band mixing
+- **Rhythm Theft** sweeps the bass out of the outgoing deck and
+  plays two short taps in a gap between high-frequency hits.
+  Both gestures sample the outgoing deck after band mixing
   and trims. Filters cannot isolate individual instruments.
 - **Smooth** crossfades the bass when evidence is weak, the sampler is
   busy or there is too little audio. A quiet capture can also leave you
   with Smooth.
+
+Both sweeps ease back to dry on the landing. Cancel with **3** during
+the sweep to return to the blend.
 
 The player picks one half-beat gap using power dips of about 6 dB.
 It compares the same slot one bar earlier. Recurring gaps are usually

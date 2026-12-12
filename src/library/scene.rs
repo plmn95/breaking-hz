@@ -322,7 +322,11 @@ impl Scene {
             if stage == 7 {
                 "Clearing".into()
             } else if data >> 61 & 1 != 0 {
-                format!("{} · Armed", f.name())
+                let filter = match f {
+                    Figure::Exchange(_) => "Low-pass",
+                    Figure::Theft(_) => "High-pass",
+                };
+                format!("{} · Armed · {filter}", f.name())
             } else {
                 format!("{} · {status} {hint}", f.name())
             }

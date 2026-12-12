@@ -138,3 +138,44 @@ impl Dub {
         }
     }
 }
+
+#[derive(Default, Copy, Clone)]
+pub(super) struct Sweep {
+    pub depth: f32,
+    low: Stereo,
+}
+
+impl Sweep {
+    // Negative closes the top, positive lifts the bass cutoff.
+    pub(super) fn apply(&mut self, input: Stereo, target: f32, rate: f32, step: f32) -> Stereo {
+        slide(&mut self.depth, target, step);
+        if self.depth == 0. {
+            self.low = input;
+            return input;
+        }
+        let mix = self.depth.abs();
+        let hz = if self.depth < 0. {
+            480. + 9500. * (1. - mix).powi(3)
+        } else {
+            35. + 760. * mix * mix
+        };
+        let w = std::f32::consts::TAU * hz;
+        let alpha = w / (rate + w);
+        std::array::from_fn(|i| {
+            let low = lp(&mut self.low[i], input[i], alpha);
+            let cut = if self.depth < 0. { input[i] - low } else { low };
+            input[i] - mix * cut
+        })
+    }
+}
+
+impl Plan {
+    pub(super) fn sweep(&self, frame: usize, beat: f64) -> f32 {
+        let left = self.tick as f64 - frame as f64 / beat;
+        let depth = ramp(0., 0.5, left) * (1. - ramp(0.5, 2.5, left));
+        match self.figure {
+            Figure::Exchange(_) => -0.88 * depth,
+            Figure::Theft(_) => 0.78 * depth,
+        }
+    }
+}
