@@ -76,6 +76,7 @@ fn slide(y: &mut f32, to: f32, step: f32) {
 }
 #[derive(Clone, Copy)]
 struct Move {
+    trade: bool,
     start: usize,
     duration: usize,
     from: f32,
@@ -94,8 +95,13 @@ struct Blend {
     high: f32,
 }
 impl Blend {
+    fn percentages(&self) -> [u8; 3] {
+        self.bands.map(|v| (100. * v).round() as u8)
+    }
+
     fn schedule(&mut self, band: usize, start: usize, duration: usize, to: f32) -> &mut Move {
         self.moves[band].insert(Move {
+            trade: false,
             start,
             duration,
             from: self.bands[band],
@@ -135,7 +141,26 @@ impl Blend {
         self.bass_b = self.bands[0] >= 0.5;
     }
 }
+// Shared by the audio and terminal sides of the packed panel word.
+pub(crate) mod trade_notice {
+    pub const PAUSED: u8 = 1;
+    pub const FINISHING: u8 = 2;
+    pub const A_MIDS: u8 = 3;
+    pub const B_MIDS: u8 = 4;
+    pub const A_HIGHS: u8 = 5;
+    pub const B_HIGHS: u8 = 6;
+}
+
+struct TradeSend {
+    start: usize,
+    deck: usize,
+    band: usize,
+    level: f32,
+}
+
 pub(super) struct Dub {
+    trade_send: Option<TradeSend>,
+    trade_notice: (u8, usize),
     pub exiting: bool,
     pub(super) history: history::History,
     plan: Option<transition::Plan>,
@@ -211,6 +236,8 @@ impl Dub {
         let beat = rate as f64 * 60000. / tempo as f64;
         let n = beat.ceil() as usize + 2;
         Self {
+            trade_send: None,
+            trade_notice: (0, 0),
             exiting: false,
             history: history::History::new(8 * n, rate),
             plan: None,
@@ -339,6 +366,8 @@ impl Dub {
         self.trace = 0;
         self.pulse = 0.;
         self.throw_level = 0.;
+        self.trade_send = None;
+        self.trade_notice = (0, 0);
         self.empty = false;
         self.until = 0;
     }
@@ -562,6 +591,99 @@ impl Dub {
             b.schedule(0, start + bar * 3 / 4, bar / 2, to);
         }
     }
+    pub fn dismiss_trade_notice(&mut self) {
+        self.trade_notice = (0, 0);
+    }
+
+    pub fn trade(&mut self, tr: &Transport, band: usize) {
+        self.trade_notice = (0, self.frame + self.rate as usize * 2);
+        if self.history.active() {
+            return;
+        }
+        if !self.running || self.blend.finish {
+            self.trade_notice.0 = if !self.running {
+                trade_notice::PAUSED
+            } else {
+                trade_notice::FINISHING
+            };
+            return;
+        }
+
+        let b = &mut self.blend;
+        // Reverse a tap in flight, even before the gains cross. For other
+        // moves trade away from the lead the player hears right now.
+        let lead = b.moves[band]
+            .filter(|m| m.trade)
+            .map_or(b.bands[band], |m| m.to);
+        let from = usize::from(lead >= 0.5);
+        let to = 1 - from;
+        let mut rms = tr.band_rms(0., self.beat, band);
+        for (i, level) in rms.iter_mut().enumerate() {
+            *level *= self.trims[2 * i] as f32 * 0.01;
+        }
+        if rms[to] < 0.0005_f32.max(rms[from] * 0.06) {
+            self.trade_notice.0 = if band == 1 {
+                [trade_notice::A_MIDS, trade_notice::B_MIDS][to]
+            } else {
+                [trade_notice::A_HIGHS, trade_notice::B_HIGHS][to]
+            };
+            return;
+        }
+        if !b.open {
+            b.stop();
+            b.open = true;
+            b.target_b = b.bands[1] < 0.5;
+        }
+        let target = if to == 1 { 0.9 } else { 0.1 };
+        if band == 1 {
+            b.bias = target;
+        } else {
+            b.high = target;
+        }
+        b.schedule(
+            band,
+            self.frame,
+            (self.rate * 0.020).round() as usize,
+            target,
+        )
+        .trade = true;
+
+        // Only one accent at a time. Rapid taps still move the dry mix.
+        if self.trade_send.is_none() && self.echo_available() {
+            let share = (self.blend.bands[band] - to as f32).abs();
+            // The strongest tape repeat arrives three quarters of a beat later.
+            // Check the receiving band there, and limit how hard a loud hit
+            // on the departing deck can drive the tape.
+            let quarter = self.beat * 0.25;
+            let hit = tr.band_rms(0., quarter, band)[from] * self.trims[2 * from] as f32 * 0.01;
+            let reply =
+                tr.band_rms(3. * quarter, quarter, band)[to] * self.trims[2 * to] as f32 * 0.01;
+            let space = 0.025 / (0.025 + rms[to]);
+            let accent = 1. + 2.7 * (0.09 / (0.09 + reply)) * (0.1 / (0.1 + hit));
+            self.trade_send = Some(TradeSend {
+                start: self.frame,
+                deck: from,
+                band,
+                level: share.sqrt() * space * 0.75 * accent,
+            });
+        }
+    }
+
+    fn echo_available(&self) -> bool {
+        self.auto_echo && !self.clearing && !self.pending && self.launch.is_none() && !self.recall
+    }
+
+    fn trade_echo(&mut self) -> Option<(usize, usize, f32)> {
+        let send = self.trade_send.as_ref()?;
+        let phase = (self.frame - send.start) as f64 / self.beat;
+        if phase >= 0.25 || !self.echo_available() {
+            self.trade_send = None;
+            return None;
+        }
+        let envelope = ramp(0., 0.015, phase) * (1. - ramp(0.10, 0.25, phase));
+        Some((send.deck, send.band, send.level * envelope))
+    }
+
     pub fn steer(&mut self, right: bool) {
         if !self.blend.open || self.blend.finish {
             return;
@@ -603,11 +725,19 @@ impl Dub {
         self.blend.stop();
     }
     // Panel word: three band percentages, blend flags, 16-bit phase
-    // (65535 = parked), one-based pattern, gesture and Ghost availability.
+    // (65535 = parked), one-based pattern, gesture, Ghost and trade notice.
     pub fn publish(&self, out: &crate::Panel) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let b = &self.blend;
-        let bands = b.bands.map(|v| (100. * v).round() as u64);
+        // The live blend is parked at the seam. Even while paused, show the
+        // trade positions recorded with the current slice of the loop.
+        let replay = self
+            .history
+            .active()
+            .then(|| self.history.meters(self.frame));
+        let bands = replay
+            .map_or_else(|| b.percentages(), |m| m.bands)
+            .map(u64::from);
         let phase = self.launch.map_or(65535, |start| {
             ((self.phase(start) / 4.).min(1.) * 65534.) as u64
         });
@@ -629,7 +759,12 @@ impl Dub {
             | shape << 48
             | (self.kind as u64) << 52
             | (self.ghost_missing as u64) << 54
-            | ((self.ghost.len > 0) as u64) << 55;
+            | ((self.ghost.len > 0) as u64) << 55
+            | (u64::from(if self.frame < self.trade_notice.1 {
+                self.trade_notice.0
+            } else {
+                0
+            }) << 56);
         if self.revision != out.revision.load(Relaxed) {
             for (chunk, word) in self.captured.as_chunks::<8>().0.iter().zip(&out.wave) {
                 word.store(u64::from_le_bytes(*chunk), Relaxed);
@@ -638,10 +773,8 @@ impl Dub {
         }
         out.timeline.store(self.timeline(), Release);
         out.meters.store(
-            if self.running && self.history.active() {
-                self.history.meters(self.frame).0
-            } else if self.running {
-                self.master.snapshot()
+            if self.running {
+                replay.map_or_else(|| self.master.snapshot(), |m| m.master)
             } else {
                 0
             },
@@ -821,6 +954,7 @@ impl Dub {
         // The displayed segments use square-root compression.
         self.master.update(meter_decay * meter_decay);
         let mut bed = [0.; 2];
+        let trade = self.trade_echo();
         let throw = self.echo_throw();
         // During the fade-out a new steering command can reverse the
         // destination. Keep the retiring send and attenuation on its source.
@@ -851,6 +985,12 @@ impl Dub {
                     echo_send[c] = gain * self.throw_level * (bands[1] + 0.25 * bands[2]);
                     bands[1] *= 1. - 0.58 * self.throw_level;
                     bands[2] *= 1. - 0.75 * self.throw_level;
+                }
+                if let Some((deck, band, level)) = trade
+                    && deck == i
+                {
+                    let departing = if band == 1 { body - bass } else { x - body };
+                    echo_send[c] += gain * level * departing;
                 }
                 for (j, v) in bands.iter().enumerate() {
                     let meter = &mut self.master.meters[i * 3 + j];
@@ -944,9 +1084,14 @@ impl Dub {
             mix[c] = bed[c] + fx;
         }
         let result = self.master.process(mix, dry_power);
-        let result = self
-            .history
-            .record(self.frame, result, self.gate, &self.master, &self.status);
+        let result = self.history.record(
+            self.frame,
+            result,
+            self.gate,
+            &self.master,
+            &self.status,
+            &self.blend,
+        );
         self.frame += 1;
         if self.frame >= self.end {
             self.running = false;

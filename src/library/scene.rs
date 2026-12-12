@@ -1,5 +1,8 @@
 use super::*;
-use crate::engine::{Gesture, Pace, dub::slice};
+use crate::engine::{
+    Gesture, Pace,
+    dub::{slice, trade_notice},
+};
 use Color::Rgb;
 
 const AMBER: Color = Rgb(255, 179, 65);
@@ -7,6 +10,13 @@ const DECK: [Color; 2] = [Rgb(39, 233, 255), Rgb(255, 91, 181)];
 pub(super) const HELP: &[&str] = &[
     "Playground   T returns to mixer",
     "Space starts or pauses both.",
+    "D trades highs. F trades mids.",
+    "Try D over A’s kick, F offbeat,",
+    "then F again on the snare.",
+    "L arms the loop. Wait for Repeat,",
+    "then Enter queues Smart at wrap.",
+    "Quiet band? Check trims or wait.",
+    "X also controls trade echoes.",
     "Enter Smart finish within 8 bars.",
     "Enter locks the timing. Repeating",
     "it leaves the finish in place.",
@@ -58,6 +68,8 @@ pub(super) fn command(key: KeyCode) -> Option<Command> {
         Enter => Command::Transition(Pace::Smart),
         Char('j' | 'J') => Command::Transition(Pace::Journey),
         Char('k' | 'K') => Command::Transition(Pace::Quick),
+        Char('d' | 'D') => Command::TradeHighs,
+        Char('f' | 'F') => Command::TradeMids,
         Char('h' | 'H') => Command::Hold,
         Char('l' | 'L') => Command::LoopMix,
         Char('x' | 'X') => Command::AutoEcho,
@@ -317,7 +329,7 @@ impl Scene {
             format!("{action} → {target} · Tip {reason} · {beats}b")
         };
         let keys = match mode {
-            1 => "L Cancel  H Hold  Enter Finish",
+            1 => "L Cancel  H Hold  Enter Finish now",
             2.. => "Locked · L Exit  Enter Finish  Esc",
             _ if repeated && pace == 2 => "Quick set  H Hold  L Loop",
             _ if repeated && pace > 0 => "Already set  K Quick  H Hold  L Loop",
@@ -337,26 +349,47 @@ impl Scene {
             };
             status.push(Span::raw(format!("   {choices}  3 Manual")));
         }
-        lines.push(Line::from(status));
+        let notice = match (data >> 56) as u8 {
+            trade_notice::PAUSED if transport == "PAUSE" => "D/F paused · Space to play",
+            trade_notice::FINISHING if finishing => "D/F locked · H to hold first",
+            trade_notice::A_MIDS => "A mids quiet · F skipped",
+            trade_notice::B_MIDS => "B mids quiet · F skipped",
+            trade_notice::A_HIGHS => "A highs quiet · D skipped",
+            trade_notice::B_HIGHS => "B highs quiet · D skipped",
+            _ => "",
+        };
+        if !notice.is_empty() && mode < 2 && transport != "END" {
+            lines.push(Line::styled(notice, Style::new().fg(AMBER).bold()));
+        } else {
+            lines.push(Line::from(status));
+        }
+        let lead = |shift: usize| {
+            let percent = (data >> shift) & 255;
+            let i = usize::from(percent >= 50);
+            Span::styled(if percent == 50 { "=" } else { ["A", "B"][i] }, DECK[i])
+        };
         if layout.is_some() {
             let n = usize::from((area.width - 32) / 3).min(30);
             let mut bars = vec![Span::styled(" A ", DECK[0])];
-            for (i, key) in [" LOW ", " MID ", " HIGH "].into_iter().enumerate() {
+            for (i, key) in [" LOW ", " F MID ", " D HIGH "].into_iter().enumerate() {
                 let share = ((data >> (8 * i)) & 255).min(100) as usize;
                 let pink = (n * share + 50) / 100;
                 bars.push(Span::raw(key));
+                bars.push(lead(8 * i));
                 bars.push(Span::styled("━".repeat(n - pink), DECK[0]));
                 bars.push(Span::styled("━".repeat(pink), DECK[1]));
             }
             bars.push(Span::styled(" B ", DECK[1]));
             lines.push(Line::from(bars));
         } else {
-            lines.push(Line::from(format!(
-                "B% Low {:3}  ↔ Mid {:3}  ↕ High {:3}",
-                data & 255,
-                data >> 8 & 255,
-                data >> 16 & 255
-            )));
+            let mut bands = Vec::new();
+            for (i, label) in ["Low ", " F Mid ", " D High "].into_iter().enumerate() {
+                let b = ((data >> (8 * i)) & 255).min(100);
+                bands.push(Span::raw(label));
+                bands.push(lead(8 * i));
+                bands.push(Span::raw(format!("{:3}%", b.max(100 - b))));
+            }
+            lines.push(Line::from(bands));
         }
         let index = (data >> 52 & 3) as usize;
         let kind = GESTURES[index];
@@ -388,8 +421,7 @@ impl Scene {
         } else if data >> 54 & 1 != 0 {
             "Ghost unavailable · finish blend".into()
         } else if reply > 0 && self.shape() == 0 && stage == 0 {
-            let lead = ["A", "B"][usize::from((data >> 8 & 255) >= 50)];
-            format!("MID {lead}  Bar {reply}/4  H Hold")
+            format!("MID {}  Bar {reply}/4  H Hold", lead(8).content)
         } else if stage == 0 && self.shape() == 0 {
             "1 Catch a beat".into()
         } else {
@@ -418,6 +450,15 @@ impl Scene {
         } else {
             "1 Tape  5 Scatter  6 Bloom  7 Ghost"
         };
+        let prompt = if mode >= 2 {
+            "REPLAYING TWO BARS"
+        } else if transport == "END" {
+            "T Return to mixer"
+        } else if finishing {
+            "H Hold to trade highs and mids"
+        } else {
+            "D Trade highs   F Trade mids"
+        };
         if let Some(l) = layout {
             lines.push(Line::from(format!("{keys}  {gestures}")));
             debug_assert_eq!(lines.len(), usize::from(l.tape_y()));
@@ -438,23 +479,15 @@ impl Scene {
                 cursor(frame, l.tape_y(), x, l.tape, AMBER);
             } else {
                 frame.render_widget(
-                    Line::styled(
-                        if mode >= 2 {
-                            " ── REPLAYING TWO BARS ── "
-                        } else {
-                            " ── PRESS 1 TO CATCH A BEAT ── "
-                        },
-                        AMBER,
-                    )
-                    .centered(),
+                    Line::styled(format!(" ── {prompt} ── "), AMBER).centered(),
                     ratatui::layout::Rect::new(0, l.tape_y() + l.tape / 2, area.width, 1),
                 );
             }
             self.draw_meters(frame, meter_rows);
             return;
         }
-        lines.push(if mode >= 2 {
-            Line::styled("REPLAYING TWO BARS", AMBER).centered()
+        lines.push(if mode >= 2 || self.shape() == 0 {
+            Line::styled(prompt, AMBER).centered()
         } else {
             self.scope(area.width, kind)
         });

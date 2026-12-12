@@ -64,6 +64,21 @@ impl Profile {
         }
     }
 
+    // Use only complete blocks inside the window. A transient just behind
+    // the cursor must never open a trade into a silent band.
+    pub fn band_rms(&self, frame: f64, duration: f64, band: usize) -> f32 {
+        if self.stride == 0 {
+            return 0.;
+        }
+        let start = (frame / self.stride as f64).ceil() as usize;
+        let end = ((frame + duration) as usize / self.stride).min(self.energy.len() - 1);
+        if end <= start {
+            return 0.;
+        }
+        let power = self.energy[end][band + 1] - self.energy[start][band + 1];
+        (power / (2 * self.stride * (end - start)) as f64).sqrt() as f32
+    }
+
     pub fn band_changes(&self, frame: f64, beat: f64) -> [f32; 3] {
         let index = |offset: f64| ((frame + offset * beat) / self.stride as f64).round() as usize;
         if self.stride == 0 || frame < 4. * beat || index(8.) >= self.energy.len() {
