@@ -316,7 +316,7 @@ impl Scene {
         };
         let label = if state >> 39 & 1 != 0 {
             "Track ended · T returns to mixer".into()
-        } else if data >> 54 & 1 != 0 {
+        } else if data >> 54 & 1 != 0 && self.figure().is_none() {
             "Ghost unavailable · finish blend".into()
         } else if let Some(f) = self.figure() {
             if stage == 7 {

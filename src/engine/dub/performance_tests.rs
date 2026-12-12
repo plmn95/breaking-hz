@@ -427,3 +427,16 @@ fn second_finish_retires_only_uncaught_auto_and_respects_manual_recall() {
     let d = e.dub.as_ref().unwrap();
     assert!(d.held && d.kind == Gesture::Bloom && d.figure.is_none());
 }
+
+#[test]
+fn releasing_at_a_beat_boundary_preserves_eight_beats_of_recall() {
+    let mut e = gap_pair(1, true);
+    peak(&mut e, 10 * BEAT);
+    e.command(Command::Keep);
+    peak(&mut e, 2 * BEAT);
+    e.command(Command::Keep);
+    peak(&mut e, 8 * BEAT - 1);
+    assert!(e.dub.as_ref().unwrap().figure.is_some());
+    peak(&mut e, 2);
+    assert!(e.dub.as_ref().unwrap().figure.is_none());
+}

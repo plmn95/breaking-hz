@@ -30,6 +30,9 @@ impl Pair {
             for n in 0..frames {
                 let mut sample = [0i16; 2];
                 sample[i] = ((n as f32 * 0.43).sin() * [14000., b][i]) as i16;
+                if i == 0 && theft.is_some() && (41000..42000).contains(&n) {
+                    sample[i] = (26000. * (n as f32 * 2.1).sin()) as i16;
+                }
                 if i == 1
                     && let Some(theft) = theft
                 {
@@ -407,6 +410,7 @@ fn compact_finish_names_and_catch_follow_the_audible_answer() {
         assert!(lines[5].contains(&format!("{name} → B")));
         assert!(lines[7].contains("Armed"));
         p.advance(8 * BEAT + 100);
+        p.tap(Char('7'));
         let lines = p.render();
         assert!(lines[7].contains("2 Catch"));
         assert!(lines[8].contains(['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']));

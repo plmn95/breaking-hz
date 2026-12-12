@@ -187,6 +187,10 @@ accent and the following bar for the landing.
   with Smooth.
 
 The player picks one half-beat gap using power dips of about 6 dB.
+It compares the same slot one bar earlier. Recurring gaps are usually
+left open unless they deepen by about 3 dB. The last bar of each eight-bar
+cycle from Grid Start also allows a fill in a recurring gap. This timing
+rule does not detect song sections.
 Grid errors, gradual changes and offbeat accents can fool it. Analysis
 stays in memory and covers only loaded WAVs.
 

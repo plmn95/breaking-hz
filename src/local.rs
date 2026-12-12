@@ -951,6 +951,7 @@ impl Transport {
             let native = t.denominator() as f64;
             let speed = t.step() as f64 / native;
             crate::analysis::Window {
+                grid_start: t.downbeat,
                 profile: &t.profile,
                 landing: t.cursor as f64 / native + ahead as f64 * speed,
                 beat: beat * speed,

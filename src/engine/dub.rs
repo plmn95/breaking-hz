@@ -390,7 +390,7 @@ impl Dub {
         } else {
             self.pending = true;
             // A command can arrive before on_beat processes the first frame of a new beat.
-            self.capture_tick = self.tick + 1 + usize::from(self.frame >= self.boundary);
+            self.capture_tick = self.current_beat() + 1;
             self.len = 0;
             self.trace = 0;
             self.held = false;
@@ -414,7 +414,7 @@ impl Dub {
             self.change = false;
             self.launch = None;
             self.pending = false;
-            self.until = self.tick + 8;
+            self.until = self.current_beat() + 8;
         } else if self.len > 0 || self.pending {
             self.manual_override();
             self.held = self.launch.is_some() || self.pending;
@@ -424,9 +424,12 @@ impl Dub {
             self.empty = true;
         }
     }
-    fn bar_ahead(&self, bars: usize) -> usize {
+    fn current_beat(&self) -> usize {
         // Commands arrive before processing the frame at a beat boundary.
-        let beat = self.tick + usize::from(self.frame >= self.boundary);
+        self.tick + usize::from(self.frame >= self.boundary)
+    }
+    fn bar_ahead(&self, bars: usize) -> usize {
+        let beat = self.current_beat();
         (((beat / 4 + bars) * 4) as f64 * self.beat).round() as usize
     }
     pub fn toggle_master(&mut self) {
