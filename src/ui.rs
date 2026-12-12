@@ -13,6 +13,7 @@ use ratatui::{DefaultTerminal, Frame};
 use rtrb::Producer;
 
 use crate::AudioState;
+use crate::chrome::{self, AMBER, DECK, ICE, mixer_line, rail};
 
 const WAVE_COLUMNS: usize = 256;
 
@@ -30,7 +31,7 @@ impl Waveform {
         }))
     }
 
-    pub(crate) fn line(&self, width: u16, length: usize, deck: DeckView) -> Line<'static> {
+    fn rows(&self, width: u16, height: u16, length: usize, deck: DeckView) -> Vec<Line<'static>> {
         let width = width as usize;
         let glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
         let to_column = |frame: usize| {
@@ -40,24 +41,32 @@ impl Waveform {
         let highlighted = deck
             .loop_region
             .map(|region| to_column(region.start)..=to_column(region.end - 1));
-        let spans = (0..width).map(|column| {
+        let mut rows = vec![Line::default(); height.into()];
+        for column in 0..width {
             let start = column * WAVE_COLUMNS / width;
             let end = ((column + 1) * WAVE_COLUMNS / width).max(start + 1);
             let peak = self.0[start..end].iter().copied().fold(0.0, f32::max);
-            let glyph = glyphs[(peak.clamp(0.0, 1.0) * 7.0).ceil() as usize];
+            let level = (peak.clamp(0., 1.) * (8. * f32::from(height) - 1.)).ceil() as usize;
             let mut style = Style::default().fg(deck.color);
             if highlighted
                 .as_ref()
                 .is_some_and(|region| region.contains(&column))
             {
-                style = style.bg(Color::DarkGray).fg(Color::Yellow);
+                style = style.bg(Color::DarkGray).fg(AMBER);
             }
             if playhead == Some(column) || (deck.queued && column == 0) {
                 style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
             }
-            Span::styled(glyph, style)
-        });
-        Line::from_iter(spans)
+            for (row, line) in rows.iter_mut().rev().enumerate() {
+                let glyph = if row == 0 || level >= 8 * row {
+                    glyphs[level.saturating_sub(8 * row).min(7)]
+                } else {
+                    " "
+                };
+                line.push_span(Span::styled(glyph, style));
+            }
+        }
+        rows
     }
 }
 
@@ -138,7 +147,7 @@ fn draw(
     channels: [ChannelStatus; 2],
     queue_full: bool,
 ) {
-    let area = frame.area();
+    let area = chrome::body(frame.area());
     if area.height < 12 || area.width < 36 {
         frame.render_widget(
             Paragraph::new(
@@ -154,7 +163,11 @@ B Vol U/I Low O/P",
 
     let [header, a, b] = Layout::vertical([
         Constraint::Length(2),
-        Constraint::Length(5),
+        Constraint::Length(if area.height >= 20 {
+            (area.height - 2) / 2
+        } else {
+            5
+        }),
         Constraint::Min(5),
     ])
     .areas(area);
@@ -173,14 +186,6 @@ B Vol U/I Low O/P",
         }
         clock
     };
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(position),
-            Line::from("R Capture H Halve B Queue Q Quit"),
-        ]),
-        header,
-    );
-
     let live_status = |channel: ChannelStatus| {
         if !channel.fader_open {
             "Silent"
@@ -204,17 +209,46 @@ B Vol U/I Low O/P",
         .capture
         .map(|capture| grid.roll_slice(phase, capture, state.division));
     let deck_a = DeckView {
-        color: Color::Cyan,
+        color: DECK[0],
         phase: Some(roll.as_ref().map_or(phase, |slice| slice.source_frame())),
         loop_region: roll.map(|slice| slice.source),
         queued: false,
     };
     let deck_b = DeckView {
-        color: Color::Magenta,
+        color: DECK[1],
         phase: state.bass.then_some(phase),
         loop_region: None,
         queued: state.queued,
     };
+    let mut audible = channels;
+    if !state.bass {
+        audible[1].level = 0;
+    }
+    let seconds = |deck: &DeckView| deck.phase.unwrap_or_default() as f64 * 2. / grid.bar() as f64;
+    chrome::paint(
+        frame,
+        audible,
+        [
+            chrome::Reel {
+                title: "Breakbeat",
+                status: format!("{a_status}{roll_status}"),
+                seconds: seconds(&deck_a),
+            },
+            chrome::Reel {
+                title: "Bassline",
+                status: b_status.clone(),
+                seconds: seconds(&deck_b),
+            },
+        ],
+    );
+    chrome::rows(
+        frame,
+        header,
+        [
+            Line::styled(position, rail(ICE)),
+            Line::styled("R Capture H Halve B Queue Q Quit", rail(AMBER)),
+        ],
+    );
     waveform(
         frame,
         a,
@@ -223,7 +257,7 @@ B Vol U/I Low O/P",
         deck_a,
         (
             format!(" A Breakbeat · {a_status}{roll_status} "),
-            mixer_line(channels[0], "Z/X", "C/V", Color::Cyan),
+            mixer_line(audible[0], "Z/X", "C/V", DECK[0], a.width - 2),
         ),
     );
     waveform(
@@ -234,34 +268,9 @@ B Vol U/I Low O/P",
         deck_b,
         (
             format!(" B Bassline · {b_status} "),
-            mixer_line(
-                ChannelStatus {
-                    level: if state.bass { channels[1].level } else { 0 },
-                    ..channels[1]
-                },
-                "U/I",
-                "O/P",
-                Color::Magenta,
-            ),
+            mixer_line(audible[1], "U/I", "O/P", DECK[1], b.width - 2),
         ),
     );
-}
-
-pub(crate) fn mixer_line(
-    channel: ChannelStatus,
-    volume_keys: &str,
-    eq_keys: &str,
-    color: Color,
-) -> Line<'static> {
-    let filled = usize::from(channel.level).div_ceil(20);
-    Line::from(vec![
-        Span::raw(format!(
-            "Vol {volume_keys} {:>3} Low {eq_keys} {:>3} ",
-            channel.fader, channel.bass_eq
-        )),
-        Span::styled("■".repeat(filled), Style::default().fg(color)),
-        Span::styled("·".repeat(5 - filled), Style::default().fg(Color::DarkGray)),
-    ])
 }
 
 fn waveform(
@@ -272,7 +281,9 @@ fn waveform(
     deck: DeckView,
     (title, mixer): (String, Line<'static>),
 ) {
-    let block = Block::bordered().title(title);
+    let block = Block::bordered()
+        .border_style(Style::new().fg(chrome::DIM))
+        .title(Line::styled(title, rail(deck.color)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -281,14 +292,10 @@ fn waveform(
         let column = beat * beats.len() / BEATS;
         beats[column] = char::from(b'1' + beat as u8);
     }
-    frame.render_widget(
-        Paragraph::new(vec![
-            wave.line(inner.width, grid.bar(), deck),
-            Line::from(beats.into_iter().collect::<String>()),
-            mixer,
-        ]),
-        inner,
-    );
+    let mut lines = wave.rows(inner.width, inner.height - 2, grid.bar(), deck);
+    lines.push(Line::styled(beats.into_iter().collect::<String>(), ICE));
+    lines.push(mixer);
+    chrome::rows(frame, inner, lines);
 }
 
 #[cfg(test)]
@@ -425,4 +432,60 @@ mod tests {
         assert!(row(terminal.backend(), 5).contains("Vol Z/X 100 Low C/V   0"));
         assert!(row(terminal.backend(), 10).contains("Vol U/I   0 Low O/P   0"));
     }
+}
+
+#[test]
+fn demo_reels_and_peaks_wait_for_the_bass_launch() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let grid = Grid::new(8000);
+    let waves = [Waveform([0.6; WAVE_COLUMNS]), Waveform([0.3; WAVE_COLUMNS])];
+    let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    for bass in [false, true] {
+        let snapshot = Snapshot {
+            frame: 1001,
+            bass,
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    grid,
+                    &waves,
+                    snapshot,
+                    [ChannelStatus {
+                        level: 75,
+                        ..Default::default()
+                    }; 2],
+                    false,
+                )
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        assert_eq!(b[(57, 9)].symbol(), "╱");
+        assert_eq!(b[(72, 9)].symbol(), if bass { "╱" } else { "─" });
+        assert_eq!(b[(87, 10)].fg, if bass { DECK[1] } else { chrome::DIM });
+        assert_eq!(b[(1, 38)].bg, chrome::RAIL);
+    }
+}
+
+#[test]
+fn shortest_roll_turns_the_spindle_before_it_wraps() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    let waves = [Waveform([0.3; WAVE_COLUMNS]), Waveform([0.4; WAVE_COLUMNS])];
+    let mut spindle = |frame| {
+        let state = Snapshot {
+            frame,
+            capture: Some(2),
+            division: 4,
+            ..Default::default()
+        };
+        term.draw(|f| draw(f, Grid::new(8000), &waves, state, Default::default(), false))
+            .unwrap();
+        term.backend().buffer()[(57, 9)].symbol().to_string()
+    };
+    let start = spindle(1);
+    assert_ne!(start, spindle(950));
+    assert_eq!(start, spindle(1001));
 }

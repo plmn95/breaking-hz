@@ -311,6 +311,11 @@ fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
     pair.lib.graphics = true;
     pair.lib.live_pixels = true;
     pair.lib.detail_classic = false;
+    let paused = pair.render_size(72, 24);
+    let silent = paused.last().unwrap();
+    assert!(silent.contains("M -0.0dB") && silent.contains('·') && !silent.contains('▮'));
+    pair.tap(Char(' '));
+    pair.advance(2000);
     for (w, h) in [(72, 24), (88, 30), (210, 58), (36, 12), (36, 28), (72, 24)] {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|frame| {
@@ -343,6 +348,10 @@ fn playground_pixel_lanes_leave_room_for_controls_and_revert_on_resize() {
         );
         if w >= 72 {
             assert!(bottom.contains("HIGH"));
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("D HIGH") && r.matches('%').count() == 3)
+            );
             assert!(rows.iter().rev().take(3).any(|line| line.contains("A LOW")));
         }
         if let Some(stage) = scene::stage(w, h) {
@@ -541,4 +550,212 @@ fn journey_and_trade_labels_agree_when_mids_are_even() {
     let rows = p.render();
     assert!(rows[6].contains("F Mid = 50%"), "{}", rows[6]);
     assert!(rows[7].contains("MID ="), "{}", rows[7]);
+}
+
+fn screen(pair: &mut Pair, term: &mut Terminal<TestBackend>) -> ratatui::buffer::Buffer {
+    term.draw(|frame| {
+        pair.lib.draw(
+            frame,
+            8000,
+            pair.engine.track_positions(),
+            pair.engine.channel_status(),
+        )
+    })
+    .unwrap();
+    term.backend().buffer().clone()
+}
+
+fn row(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+#[test]
+fn reels_follow_independent_source_positions_and_freeze_on_pause() {
+    let mut p = Pair::new();
+    p.tap(Char('t'));
+    p.advance(2000);
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    let mut reels = |pair: &mut Pair| {
+        let b = screen(pair, &mut term);
+        [57, 72].map(|x| b[(x, 9)].symbol().to_string())
+    };
+    let initial = reels(&mut p);
+    p.tap(Char('a'));
+    p.advance(1100);
+    let moving = reels(&mut p);
+    assert_ne!(moving[0], initial[0]);
+    assert_eq!(moving[1], initial[1]);
+    p.tap(Char('a'));
+    let paused = reels(&mut p);
+    p.advance(2400);
+    assert_eq!(reels(&mut p), paused);
+    p.tap(Char('j'));
+    p.advance(1200);
+    let other = reels(&mut p);
+    assert_eq!(other[0], paused[0]);
+    assert_ne!(other[1], paused[1]);
+}
+
+#[test]
+fn mixer_scene_and_prep_keep_images_inside_detail_rows() {
+    let mut p = Pair::new();
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    for graphics in [false, true] {
+        p.lib.graphics = graphics;
+        for (w, h) in [(210, 54), (130, 40), (80, 24)] {
+            term.backend_mut().resize(w, h);
+            let b = screen(&mut p, &mut term);
+            let layout = scene::stage(w, h).unwrap();
+            for i in 0..2 {
+                let top = layout.deck_y(i);
+                assert_eq!(b[(w / 4, top)].symbol(), if graphics { "│" } else { "▀" });
+                assert_eq!(b[(0, top)].bg == Color::Reset, graphics);
+                assert!(row(&b, top + layout.rows + 1).contains("Low EQ"));
+            }
+            assert!(row(&b, h - 1).contains("M -"));
+            assert!(row(&b, chrome::body(b.area).y).contains("PLAYGROUND"));
+            assert_eq!(row(&b, 8).contains("B H Z"), h >= 40);
+        }
+    }
+    p.tap(Char('t'));
+    p.advance(2000);
+    for (w, h) in [(210, 54), (130, 40), (80, 24), (36, 18)] {
+        term.backend_mut().resize(w, h);
+        for graphics in [true, false] {
+            p.lib.graphics = graphics;
+            let b = screen(&mut p, &mut term);
+            for i in 0..2 {
+                let lane = Library::mix_lane(b.area, i);
+                for y in lane.y..lane.bottom() {
+                    assert_eq!(b[(w / 4, y)].symbol(), if graphics { "│" } else { "▀" });
+                    assert_eq!(b[(0, y)].bg == Color::Reset, graphics);
+                }
+                assert_eq!(b[(0, lane.bottom())].fg, chrome::OVERVIEW[i as usize]);
+                assert!(row(&b, lane.bottom() + 1).contains("Low"));
+            }
+        }
+        p.lib.graphics = true;
+        p.tap(KeyCode::Tab);
+        let b = screen(&mut p, &mut term);
+        assert!(b.content.iter().all(|cell| cell.bg != Color::Reset));
+        p.tap(Char('/'));
+        assert!(row(&screen(&mut p, &mut term), chrome::body(b.area).y).contains("Search >"));
+        p.tap(KeyCode::Esc);
+        p.tap(Char('?'));
+        let b = screen(&mut p, &mut term);
+        assert!(b.content.iter().all(|cell| cell.bg != Color::Reset));
+        p.tap(KeyCode::Esc);
+        p.tap(Char('f'));
+        let b = screen(&mut p, &mut term);
+        let lane = Library::prep_lane(b.area);
+        assert_eq!(b[(0, lane.y)].bg, Color::Reset);
+        assert_eq!(b[(0, lane.bottom())].fg, chrome::OVERVIEW[0]);
+        let (mut tx, mut rx) = RingBuffer::new(1);
+        p.lib.detail_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: w / 2,
+                row: lane.bottom(),
+                modifiers: KeyModifiers::NONE,
+            },
+            w,
+            h,
+            &mut tx,
+        );
+        assert!(matches!(
+            rx.pop(),
+            Ok(Command::PrepTransport(Deck::A, Some(200000)))
+        ));
+        p.tap(Char('t'));
+        assert!(row(&screen(&mut p, &mut term), lane.bottom() + 1).contains("BPM [seconds]"));
+        p.tap(KeyCode::Esc);
+        p.tap(KeyCode::Esc);
+        p.tap(KeyCode::Tab);
+    }
+}
+
+#[test]
+fn active_reply_reserves_its_own_lane_before_master_meters() {
+    let mut p = Pair::new();
+    p.tap(Char(' '));
+    p.tap(Char('5'));
+    p.advance(BEAT);
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    for graphics in [false, true] {
+        p.lib.graphics = graphics;
+        let b = screen(&mut p, &mut term);
+        let y = (0..40).find(|&y| row(&b, y).contains("1 Tape")).unwrap();
+        assert!(row(&b, y - 1).contains("Scatter"));
+        assert!(row(&b, 39).contains("M -"));
+        if graphics {
+            assert_eq!(b[(0, y + 1)].bg, Color::Reset);
+            assert!(row(&b, y + 1).contains('│'));
+        } else {
+            assert!((y + 1..37).any(|line| b[(0, line)].fg == AMBER));
+        }
+    }
+}
+
+#[test]
+fn deck_status_and_next_action_agree_on_pause() {
+    let mut pair = Pair::new();
+    pair.tap(Char('t'));
+    pair.advance(2000);
+    pair.tap(Char('a'));
+    pair.advance(1200);
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    let b = screen(&mut pair, &mut term);
+    assert!(row(&b, 13).contains("A Pause"));
+    assert!(
+        !b.content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+            .contains("A / J Play")
+    );
+    pair.tap(Char('a'));
+    pair.advance(1000);
+    let b = screen(&mut pair, &mut term);
+    assert!(row(&b, 9).contains("Paused"), "{}", row(&b, 9));
+    assert!(row(&b, 15).contains("A Paused"));
+}
+
+#[test]
+fn compact_strip_reserves_track_and_grid_warning() {
+    let mut pair = Pair::new();
+    pair.tap(Char('t'));
+    pair.advance(2000);
+    let t = pair.lib.tracks[0].as_mut().unwrap();
+    t.name = "Rising Sun.wav".to_owned();
+    t.bar_label = "Check beat 1";
+    let mut term = Terminal::new(TestBackend::new(36, 12)).unwrap();
+    let b = screen(&mut pair, &mut term);
+    let strip = row(&b, 3);
+    assert!(
+        strip.contains("Rising") && strip.contains("beat 1"),
+        "{strip}"
+    );
+}
+
+#[test]
+fn cassette_uses_the_audible_frame_for_each_deck() {
+    let mut pair = Pair::new();
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    for (cursors, expected) in [
+        ([720., 0.], "( ╱ ) ▓▓▒░░▒▓▓ ( ─ )"),
+        ([0., 720.], "( ─ ) ▓▓▒░░▒▓▓ ( ╱ )"),
+    ] {
+        term.draw(|frame| {
+            pair.lib.draw_at(
+                frame,
+                8000,
+                pair.engine.track_positions(),
+                pair.engine.channel_status(),
+                cursors,
+            )
+        })
+        .unwrap();
+        let tape = row(term.backend().buffer(), 9);
+        assert!(tape.contains(expected), "{tape}");
+    }
 }

@@ -42,6 +42,30 @@ use `cargo run --locked` for the browser or the following for the demo.
 cargo run --locked -- --demo
 ```
 
+## Read the decks
+
+The browser opens with two deck strips above the results. Follow the
+highlighted **>** row, press **Enter** to open a folder, or pick a WAV
+and press **1** for cyan A or **2** for pink B. After loading, use **A**
+or **J** to play. Press **Tab** to pick another track. For Playground,
+check both grids in Prep, stop both decks, cancel queued starts and
+press **T** in the mixer.
+
+The deck strips show transport, seconds left and effective BPM.
+Waveforms start in deck colors. Press **N** in the mixer or Prep to
+switch between deck colors and the frequency spectrum. The
+quieter waveform below the scrolling detail shows your place in the
+whole track. The next row has volume, low EQ and a peak meter. A moving
+waveform can be silent with the fader down.
+
+At 36 × 12 the browser keeps the selected result and compact controls.
+At 80 × 24 the Breaking Hz crest fits above the decks. At 130 × 40
+and 210 × 54 both headphone skulls and a five-line cassette fit too.
+The artwork works in ordinary terminal cells. Each spindle follows its
+own source position, holds on pause and follows the recorded playhead
+during Repeat. In Playground the amber sampler lane and master meter
+stay below the decks.
+
 ## Demo controls
 
 | Key | Action |
@@ -477,6 +501,11 @@ Smart Master bypass, band meters and resizing through 72 × 24.
 Unequal-tempo stereo tests check Smart in both directions, Hold and
 replanning, Quick and Journey deadlines, loop seams, return positions,
 pause, Clear and reentry.
+Offscreen terminal tests exercise the browser, mixer and Playground at
+36 × 12, 80 × 24, 130 × 40 and 210 × 54. They check Unicode selection,
+spindle motion, paused positions, cell waveforms and the space reserved
+for inline images. These tests do not capture a live terminal or assess
+sound quality.
 The Linux and macOS pull-request jobs build the app and run the suite without
 an audio device.
 

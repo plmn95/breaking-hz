@@ -3,10 +3,8 @@ use crate::engine::{
     Gesture, Pace,
     dub::{slice, trade_notice},
 };
-use Color::Rgb;
 
-const AMBER: Color = Rgb(255, 179, 65);
-const DECK: [Color; 2] = [Rgb(39, 233, 255), Rgb(255, 91, 181)];
+use crate::chrome::{AMBER, BG, DECK, DIM};
 pub(super) const HELP: &[&str] = &[
     "Playground   T returns to mixer",
     "Space starts or pauses both.",
@@ -175,7 +173,9 @@ impl Scene {
         channels: [ChannelStatus; 2],
     ) {
         let area = frame.area();
-        let layout = playground_layout(library, area.width, area.height);
+        let pixels = library.show_live_pixels(area.width, area.height);
+        let layout = stage(area.width, area.height);
+        let body = chrome::body(area);
         let meter_rows = if area.height >= 28 { 3 } else { 1 };
         let state = self.state;
         let data = self.data;
@@ -186,18 +186,18 @@ impl Scene {
         } else {
             "PAUSE"
         };
-        let mut lines = vec![Line::default(); layout.map_or(0, |l| l.logo as usize)];
+        let mut lines = Vec::new();
         if layout.is_some() {
             lines.push(Line::styled(
                 format!(
                     " ▓ PLAYGROUND  {transport}   Space Start/Pause   T Exit   ? Help   ^C Quit"
                 ),
-                Style::new().fg(Color::White).bg(Rgb(24, 30, 52)).bold(),
+                chrome::rail(ICE),
             ));
         } else {
             lines.push(Line::styled(
                 format!("▓ PLAYGROUND {transport} Space T Exit ?"),
-                Style::new().fg(Color::White).bold(),
+                chrome::rail(ICE),
             ));
         }
         for (i, color) in DECK.into_iter().enumerate() {
@@ -208,23 +208,25 @@ impl Scene {
             let volume = state >> (24 + i * 16) & 127;
             let eq = state >> (32 + i * 16) & 127;
             let name = ["A", "B"][i];
+            let remaining = library.remaining(i, pos, rate);
+            let bpm = format_bpm(pos.bpm_milli);
             if layout.is_some() {
-                let n = usize::from(channels[i].level.min(100)) / 10;
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {name} "), Style::new().fg(BG).bg(color).bold()),
-                    Span::styled(
-                        format!("  PEAK {}{}  ", "▮".repeat(n), "·".repeat(10 - n)),
-                        color,
-                    ),
-                    Span::styled(track.name.clone(), Color::White),
-                ]));
+                lines.push(chrome::deck_strip(
+                    i,
+                    Span::raw(transport),
+                    remaining,
+                    &bpm,
+                    &track.name,
+                    false,
+                    area.width,
+                ));
             } else {
                 lines.push(Line::styled(
                     format!(
-                        "{name} V{volume:3} L{eq:3} ▸{:3} {}",
+                        "{name} V{volume} L{eq} ▸{} {remaining}s {bpm}b {}",
                         channels[i].level, track.name
                     ),
-                    Style::new().fg(color).bg(Rgb(24, 30, 52)).bold(),
+                    chrome::rail(color),
                 ));
             }
             let grid = track
@@ -232,7 +234,9 @@ impl Scene {
                 .map(|p| BeatGrid::new(rate, p.bpm, Prep::frame(p.anchor, rate)));
             let mut view = library.mix_view(i, track, pos, rate, grid.as_ref());
             if let Some(l) = layout {
-                lines.extend((0..l.rows).map(|_| Line::default()));
+                view.palette = [Palette::DeckA, Palette::DeckB][i];
+                let mode = Detail::mode(pixels, !library.detail_classic);
+                track.append_detail(&mut lines, &view, area.width, l.rows, color, mode);
             } else if area.height >= 21
                 && let Some(spectrum) = &track.spectrum
             {
@@ -254,22 +258,26 @@ impl Scene {
                 }
             }
             if area.height >= 16 {
-                lines.push(
-                    track
-                        .wave
-                        .overview(area.width, track.length, pos.cursor, color),
-                );
+                lines.push(track.wave.overview(
+                    area.width,
+                    track.length,
+                    pos.cursor,
+                    chrome::OVERVIEW[i],
+                ));
             }
             if layout.is_some() {
-                let keys = [("Q/W", "E/R"), ("U/I", "O/P")][i];
-                lines.push(Line::styled(
-                    format!(
-                        " {} Volume {volume:3}   {} Low EQ {eq:3}    {} BPM",
-                        keys.0,
-                        keys.1,
-                        format_bpm(pos.bpm_milli)
-                    ),
-                    Style::new().fg(color).bg(Rgb(24, 30, 52)),
+                // Playground reports band-weighted faders separately from the player's trims.
+                let trims = ChannelStatus {
+                    fader: volume as u8,
+                    bass_eq: eq as u8,
+                    ..channels[i]
+                };
+                lines.push(mixer_line(
+                    trims,
+                    &mixer_keys(i, 0, 1),
+                    &mixer_keys(i, 2, 3),
+                    color,
+                    area.width,
                 ));
             }
         }
@@ -369,13 +377,14 @@ impl Scene {
             Span::styled(if percent == 50 { "=" } else { ["A", "B"][i] }, DECK[i])
         };
         if layout.is_some() {
-            let n = usize::from((area.width - 32) / 3).min(30);
+            let n = usize::from((area.width - 45) / 3).min(48);
             let mut bars = vec![Span::styled(" A ", DECK[0])];
             for (i, key) in [" LOW ", " F MID ", " D HIGH "].into_iter().enumerate() {
                 let share = ((data >> (8 * i)) & 255).min(100) as usize;
                 let pink = (n * share + 50) / 100;
                 bars.push(Span::raw(key));
                 bars.push(lead(8 * i));
+                bars.push(Span::raw(format!("{:3}% ", share.max(100 - share))));
                 bars.push(Span::styled("━".repeat(n - pink), DECK[0]));
                 bars.push(Span::styled("━".repeat(pink), DECK[1]));
             }
@@ -444,6 +453,13 @@ impl Scene {
                 },
             ));
         }
+        if layout.is_some() {
+            sampler.push(Span::raw(if data >> 55 & 1 != 0 {
+                "   Ghost ready"
+            } else {
+                "   Ghost unavailable"
+            }));
+        }
         lines.push(Line::from(sampler));
         let gestures = if mode >= 2 {
             "Space Pause   Esc Return now"
@@ -460,23 +476,35 @@ impl Scene {
             "D Trade highs   F Trade mids"
         };
         if let Some(l) = layout {
-            lines.push(Line::from(format!("{keys}  {gestures}")));
-            debug_assert_eq!(lines.len(), usize::from(l.tape_y()));
-            frame.render_widget(
-                Paragraph::new(lines).style(Style::new().bg(BG).fg(Rgb(219, 232, 255))),
-                area,
-            );
-            crest(
-                frame,
-                ratatui::layout::Rect::new(0, 0, area.width, l.logo + 2),
-                channels,
-            );
-            for i in 0..2 {
-                cursor(frame, l.deck_y(i), area.width / 4, l.rows, Color::White);
+            lines.push(Line::styled(
+                format!("{keys}  {gestures}"),
+                chrome::rail(chrome::ICE),
+            ));
+            debug_assert_eq!(lines.len(), usize::from(l.tape_y() - body.y));
+            chrome::rows(frame, body, lines);
+            if pixels {
+                for i in 0..2 {
+                    chrome::image_lane(
+                        frame,
+                        l.deck_y(i),
+                        l.rows,
+                        Some((area.width / 4, Color::White)),
+                    );
+                }
             }
-            if self.shape() > 0 {
+            if self.shape() > 0 && pixels {
                 let x = (u64::from(area.width) * (data >> 32 & 65535) / 65535) as u16;
-                cursor(frame, l.tape_y(), x, l.tape, AMBER);
+                chrome::image_lane(
+                    frame,
+                    l.tape_y(),
+                    l.tape,
+                    Some((x.min(area.width - 1), AMBER)),
+                );
+            } else if self.shape() > 0 {
+                frame.render_widget(
+                    self.scope(area.width, kind),
+                    ratatui::layout::Rect::new(0, l.tape_y() + l.tape / 2, area.width, 1),
+                );
             } else {
                 frame.render_widget(
                     Line::styled(format!(" ── {prompt} ── "), AMBER).centered(),
@@ -514,10 +542,7 @@ impl Scene {
                 Style::new().fg(DECK[1]),
             ));
         }
-        frame.render_widget(
-            Paragraph::new(lines).style(Style::new().bg(Rgb(8, 12, 21)).fg(Rgb(219, 232, 255))),
-            area,
-        );
+        chrome::rows(frame, body, lines);
         self.draw_meters(frame, meter_rows);
     }
 
@@ -591,11 +616,9 @@ fn segments(spans: &mut Vec<Span<'static>>, value: u8, n: u16, color: Color) {
         (usize::from(value) * usize::from(n)).div_ceil(255)
     };
     spans.push(Span::styled("▮".repeat(count), color));
-    spans.push(Span::styled("▮".repeat(usize::from(n) - count), DIM));
+    spans.push(Span::styled("·".repeat(usize::from(n) - count), DIM));
 }
 
-const BG: Color = Rgb(8, 12, 21);
-const DIM: Color = Rgb(48, 59, 86);
 #[derive(Clone, Copy)]
 pub(super) struct Stage {
     logo: u16,
@@ -615,13 +638,7 @@ pub(super) fn stage(width: u16, height: u16) -> Option<Stage> {
     if width < 72 || height < 24 {
         return None;
     }
-    let logo = if height >= 40 {
-        7
-    } else if height >= 30 {
-        5
-    } else {
-        4
-    };
+    let logo = chrome::header_rows(width, height);
     let available = height - logo - 11 - if height >= 28 { 3 } else { 1 };
     let rows = (available.min(36) * 2 / 5).min(14);
     Some(Stage {
@@ -630,23 +647,6 @@ pub(super) fn stage(width: u16, height: u16) -> Option<Stage> {
         tape: (available - 2 * rows).min(8),
         width,
     })
-}
-fn playground_layout(library: &Library, w: u16, h: u16) -> Option<Stage> {
-    library
-        .show_live_pixels(w, h)
-        .then(|| stage(w, h))
-        .flatten()
-}
-fn cursor(frame: &mut Frame, y: u16, x: u16, rows: u16, color: Color) {
-    for j in y..y + rows {
-        for i in 0..frame.area().width {
-            let cell = &mut frame.buffer_mut()[(i, j)];
-            cell.set_bg(Color::Reset);
-            if i == x {
-                cell.set_char('│').set_fg(color);
-            }
-        }
-    }
 }
 impl Scene {
     fn shape(&self) -> usize {
@@ -695,169 +695,3 @@ const GESTURES: [Gesture; 4] = [
     Gesture::Bloom,
     Gesture::Ghost,
 ];
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let (Rgb(r, g, b), Rgb(x, y, z)) = (a, b) else {
-        return a;
-    };
-    let m = |u: u8, v: u8| (u as f32 + (v as f32 - u as f32) * t.clamp(0., 1.)) as u8;
-    Rgb(m(r, x), m(g, y), m(b, z))
-}
-fn pair(f: &mut Frame, x: u16, y: u16, t: Color, b: Color) {
-    let cell = &mut f.buffer_mut()[(x, y)];
-    if t == b {
-        cell.set_char(' ').set_bg(t);
-    } else if t == BG {
-        cell.set_char('▄').set_fg(b).set_bg(BG);
-    } else {
-        cell.set_char('▀').set_fg(t).set_bg(b);
-    }
-}
-const FONT: [[u8; 9]; 10] = [
-    [126, 127, 99, 99, 126, 99, 99, 127, 126],
-    [126, 127, 99, 99, 126, 124, 110, 103, 99],
-    [127, 127, 96, 96, 124, 96, 96, 127, 127],
-    [28, 62, 119, 99, 99, 127, 127, 99, 99],
-    [99, 103, 110, 124, 120, 124, 110, 103, 99],
-    [63, 63, 12, 12, 12, 12, 12, 63, 63],
-    [99, 115, 123, 123, 111, 111, 103, 103, 99],
-    [62, 127, 99, 96, 111, 103, 99, 127, 62],
-    [99, 99, 99, 99, 127, 127, 99, 99, 99],
-    [127, 127, 7, 14, 28, 56, 112, 127, 127],
-];
-const MASK: [&str; 14] = [
-    "      +++++++      ",
-    "    ++.......++    ",
-    "   +..#######..+   ",
-    "  +.###########.+  ",
-    "  +#############+  ",
-    " **##.........##** ",
-    " **#...#####...#** ",
-    " **#.   .#.   .#** ",
-    " **#.  X . X  .#** ",
-    " **##...# #...##** ",
-    "  * .###   ###. *  ",
-    "     .#######.     ",
-    "      # # # #      ",
-    "      . . . .      ",
-];
-fn crest(f: &mut Frame, r: ratatui::layout::Rect, signals: [ChannelStatus; 2]) {
-    let w = r.width as usize;
-    let h = (r.height - 2) as usize * 2;
-    let scale = if w >= 183 { 2 } else { 1 };
-    let glyph = if w < 88 { 5 } else { 7 * scale };
-    let width = (glyph + 1) * 10 + 6;
-    let ox = (w - width) / 2;
-    let [a, b] = DECK;
-    let dark = Rgb(41, 32, 115);
-    let white = Rgb(248, 254, 255);
-    let mut pix = vec![BG; w * h];
-    let hh = h - 1;
-    for depth in (0..=1).rev() {
-        for y in 0..hh {
-            let yy = if hh == 7 {
-                [0, 2, 3, 4, 6, 7, 8][y]
-            } else {
-                y * 9 / hh
-            };
-            let slant = (hh - 1 - y) * 3 / (hh - 1);
-            for (i, font) in FONT.iter().enumerate() {
-                let c = if i < 8 { a } else { b };
-                let face = match yy {
-                    0 => white,
-                    1 => mix(white, c, 0.43),
-                    2 => c,
-                    3 => mix(dark, c, 0.61),
-                    4 => mix(dark, c, 0.17),
-                    5 => mix(white, c, 0.32),
-                    6 => c,
-                    7 => mix(dark, c, 0.80),
-                    _ => mix(dark, c, 0.54),
-                };
-                for x in 0..glyph {
-                    let gx = if glyph == 5 {
-                        [0, 2, 3, 4, 6][x]
-                    } else {
-                        x / scale
-                    };
-                    if font[yy] & (64 >> gx) == 0 {
-                        continue;
-                    }
-                    let col = ox + slant + i * (glyph + 1) + if i >= 8 { 2 } else { 0 } + x + depth;
-                    let bevel = gx == 0 || (gx > 0 && font[yy] & (128 >> gx) == 0);
-                    pix[(y + depth) * w + col] = if depth == 1 {
-                        mix(BG, dark, 0.94)
-                    } else if bevel {
-                        mix(face, white, 0.22)
-                    } else {
-                        face
-                    };
-                }
-            }
-        }
-    }
-    for side in 0..2 {
-        let sig = &signals[side];
-        let color = [a, b][side];
-        let skull = ox >= 22;
-        let start = if skull { 20 } else { 0 };
-        for x in 0..ox.saturating_sub(1) {
-            let col = if side == 0 { x } else { w - 1 - x };
-            for y in 0..h {
-                let v = if skull && x < 19 {
-                    let ch = MASK[y * 14 / h].as_bytes()[if side == 0 { x } else { 18 - x }];
-                    match ch {
-                        b'#' => mix(white, color, y as f32 / h as f32),
-                        b'.' => mix(dark, color, 0.48),
-                        b'+' => color,
-                        b'*' => {
-                            if x % 2 == 0 {
-                                color
-                            } else {
-                                mix(dark, color, 0.6)
-                            }
-                        }
-                        b'X' => {
-                            if sig.level > 0 {
-                                mix(b, a, side as f32)
-                            } else {
-                                DIM
-                            }
-                        }
-                        _ => BG,
-                    }
-                } else if x >= start {
-                    let len = ox - start;
-                    let k = x - start;
-                    let amp = f32::from(sig.level) / 100.;
-                    let dist = y.abs_diff(h / 2);
-                    let peak = (amp * (h as f32 / 2. - 1.)) as usize;
-                    if dist == 0 {
-                        mix(dark, color, 0.83)
-                    } else if dist <= peak && k % 3 != 2 {
-                        mix(color, white, dist as f32 / h as f32)
-                    } else if dist == 1 + k * 4 / len && k % 4 != 3 {
-                        mix(dark, color, 0.41)
-                    } else if dist == 2 + k * 4 / len {
-                        dark
-                    } else {
-                        BG
-                    }
-                } else {
-                    BG
-                };
-                pix[y * w + col] = v;
-            }
-        }
-    }
-    for y in 0..h / 2 {
-        for x in 0..w {
-            pair(
-                f,
-                r.x + x as u16,
-                r.y + y as u16,
-                pix[y * 2 * w + x],
-                pix[(y * 2 + 1) * w + x],
-            );
-        }
-    }
-}
