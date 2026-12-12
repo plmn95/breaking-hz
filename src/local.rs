@@ -946,12 +946,13 @@ impl Transport {
     pub(crate) fn levels(&self) -> [f32; 2] {
         self.tracks.each_ref().map(|t| t.profile.level)
     }
-    pub(crate) fn band_rms(&self, beat: f64, band: usize) -> [f32; 2] {
+    pub(crate) fn band_rms(&self, ahead: f64, duration: f64, band: usize) -> [f32; 2] {
         self.tracks.each_ref().map(|t| {
             let native = t.denominator() as f64;
+            let speed = t.step() as f64 / native;
             t.profile.band_rms(
-                t.cursor as f64 / native,
-                beat * t.step() as f64 / native,
+                t.cursor as f64 / native + ahead * speed,
+                duration * speed,
                 band,
             )
         })

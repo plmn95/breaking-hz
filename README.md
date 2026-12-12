@@ -175,16 +175,18 @@ and **Enter** to release into Smart at the wrap. Or skip the loop and
 press **Enter** when you want to finish.
 
 Each tap trades the lead of one band over 20 ms, even mid-ramp. The
-letters beside the bands show who leads. Bass and destination stay put.
+letters beside the bands show who leads. On small screens the number
+shows that deck’s share of the band. Bass and destination stay put.
 Use the arrows to fine-tune and **4** to queue the bass. During a finish,
 press **H** before trading. During Repeat, release the loop first.
 
 The player checks the next beat at each deck’s matched speed and volume.
 If the requested band is too quiet, the mix stays put. Check the trim or
-try again a beat later. These are frequency bands, not isolated instruments.
-The outgoing band briefly feeds tape echo, with less send for a dense
-reply. Rapid taps share one accent. **X** stops new sends and manual
-sampler gestures take priority.
+try again a beat later. Each frequency band can contain several instruments.
+The outgoing band briefly feeds tape echo. A gap on the receiving deck
+three quarters of a beat later makes room for a stronger reply. Loud
+outgoing hits get less boost. Rapid taps share one accent. **X** stops
+new sends and manual sampler gestures take priority.
 
 #### Stay in a blend
 

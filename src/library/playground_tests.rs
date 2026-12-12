@@ -468,6 +468,12 @@ fn compact_trade_keys_leads_and_refusals() {
         "{}",
         rows[6]
     );
+    assert!(
+        rows[6].contains("Low A100%") && rows[6].trim_end().ends_with("D High B 90%"),
+        "{:?}",
+        rows[6]
+    );
+    assert!(rows[8].contains("D Trade highs   F Trade mids"));
     assert!(rows[10].contains("Enter Finish") && rows[10].contains("L Loop"));
     p.tap(Char('f'));
     p.advance(160);

@@ -597,7 +597,7 @@ impl Dub {
             .map_or(b.bands[band], |m| m.to);
         let from = usize::from(lead >= 0.5);
         let to = 1 - from;
-        let mut rms = tr.band_rms(self.beat, band);
+        let mut rms = tr.band_rms(0., self.beat, band);
         for (i, level) in rms.iter_mut().enumerate() {
             *level *= self.trims[2 * i] as f32 * 0.01;
         }
@@ -627,12 +627,20 @@ impl Dub {
         // Only one accent at a time. Rapid taps still move the dry mix.
         if self.trade_send.is_none() && self.echo_available() {
             let share = (self.blend.bands[band] - to as f32).abs();
+            // The strongest tape repeat arrives three quarters of a beat later.
+            // Check the receiving band there, and limit how hard a loud hit
+            // on the departing deck can drive the tape.
+            let quarter = self.beat * 0.25;
+            let hit = tr.band_rms(0., quarter, band)[from] * self.trims[2 * from] as f32 * 0.01;
+            let reply =
+                tr.band_rms(3. * quarter, quarter, band)[to] * self.trims[2 * to] as f32 * 0.01;
             let space = 0.025 / (0.025 + rms[to]);
+            let accent = 1. + 2.7 * (0.09 / (0.09 + reply)) * (0.1 / (0.1 + hit));
             self.trade_send = Some(TradeSend {
                 start: self.frame,
                 deck: from,
                 band,
-                level: share.sqrt() * space * 0.75,
+                level: share.sqrt() * space * 0.75 * accent,
             });
         }
     }

@@ -378,15 +378,14 @@ impl Scene {
             bars.push(Span::styled(" B ", DECK[1]));
             lines.push(Line::from(bars));
         } else {
-            lines.push(Line::from(vec![
-                Span::raw("B% Low "),
-                lead(0),
-                Span::raw(format!("{:3} F Mid ", data & 255)),
-                lead(8),
-                Span::raw(format!("{:3} D High ", data >> 8 & 255)),
-                lead(16),
-                Span::raw(format!("{:3}", data >> 16 & 255)),
-            ]));
+            let mut bands = Vec::new();
+            for (i, label) in ["Low ", " F Mid ", " D High "].into_iter().enumerate() {
+                let b = ((data >> (8 * i)) & 255).min(100);
+                bands.push(Span::raw(label));
+                bands.push(lead(8 * i));
+                bands.push(Span::raw(format!("{:3}%", b.max(100 - b))));
+            }
+            lines.push(Line::from(bands));
         }
         let index = (data >> 52 & 3) as usize;
         let kind = GESTURES[index];
@@ -448,6 +447,15 @@ impl Scene {
         } else {
             "1 Tape  5 Scatter  6 Bloom  7 Ghost"
         };
+        let prompt = if mode >= 2 {
+            "REPLAYING TWO BARS"
+        } else if transport == "END" {
+            "T Return to mixer"
+        } else if finishing {
+            "H Hold to trade highs and mids"
+        } else {
+            "D Trade highs   F Trade mids"
+        };
         if let Some(l) = layout {
             lines.push(Line::from(format!("{keys}  {gestures}")));
             debug_assert_eq!(lines.len(), usize::from(l.tape_y()));
@@ -468,23 +476,15 @@ impl Scene {
                 cursor(frame, l.tape_y(), x, l.tape, AMBER);
             } else {
                 frame.render_widget(
-                    Line::styled(
-                        if mode >= 2 {
-                            " ── REPLAYING TWO BARS ── "
-                        } else {
-                            " ── PRESS 1 TO CATCH A BEAT ── "
-                        },
-                        AMBER,
-                    )
-                    .centered(),
+                    Line::styled(format!(" ── {prompt} ── "), AMBER).centered(),
                     ratatui::layout::Rect::new(0, l.tape_y() + l.tape / 2, area.width, 1),
                 );
             }
             self.draw_meters(frame, meter_rows);
             return;
         }
-        lines.push(if mode >= 2 {
-            Line::styled("REPLAYING TWO BARS", AMBER).centered()
+        lines.push(if mode >= 2 || self.shape() == 0 {
+            Line::styled(prompt, AMBER).centered()
         } else {
             self.scope(area.width, kind)
         });

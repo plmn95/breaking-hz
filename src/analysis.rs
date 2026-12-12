@@ -64,13 +64,14 @@ impl Profile {
         }
     }
 
-    // Average over a beat so a gap between hits isn't mistaken for silence.
-    pub fn band_rms(&self, frame: f64, beat: f64, band: usize) -> f32 {
+    // Use only complete blocks inside the window. A transient just behind
+    // the cursor must never open a trade into a silent band.
+    pub fn band_rms(&self, frame: f64, duration: f64, band: usize) -> f32 {
         if self.stride == 0 {
             return 0.;
         }
-        let start = frame as usize / self.stride;
-        let end = ((frame + beat) as usize / self.stride).min(self.energy.len() - 1);
+        let start = (frame / self.stride as f64).ceil() as usize;
+        let end = ((frame + duration) as usize / self.stride).min(self.energy.len() - 1);
         if end <= start {
             return 0.;
         }

@@ -886,3 +886,64 @@ fn trade_loop_replays_the_exchange_and_releases_to_smart() {
     assert!(d.plan.is_some_and(|p| p.pace == Pace::Smart));
     assert_eq!(d.blend.bands, [0., 0.1, 0.9]);
 }
+
+#[test]
+fn arming_the_loop_preserves_trade_taps_in_the_same_audio_buffer() {
+    for elapsed in [0, 40, 100] {
+        let mut e = stereo_pair(1, 5, |_, _, n| 0.4 * (1.3 * n as f32).sin());
+        e.command(Command::TradeHighs);
+        e.command(Command::TradeMids);
+        peak(&mut e, elapsed);
+        e.command(Command::LoopMix);
+        peak(&mut e, 161 - elapsed);
+        let b = &e.dub.as_ref().unwrap().blend;
+        assert_eq!(b.bands, [0., 0.9, 0.9], "loop armed after {elapsed} frames");
+        assert_eq!((b.bias, b.high), (0.9, 0.9));
+        peak(&mut e, 2 * BAR - 161);
+        assert!(e.dub.as_ref().unwrap().history.active());
+    }
+}
+
+#[test]
+fn a_hit_before_the_cursor_does_not_authorize_a_silent_trade() {
+    let mut e = stereo_pair(1, 5, |i, _, n| {
+        let gain = if i == 0 {
+            0.1
+        } else if (4803..4823).contains(&n) {
+            0.8
+        } else {
+            0.
+        };
+        gain * (2.15 * n as f32).sin()
+    });
+    peak(&mut e, 4032);
+    e.command(Command::TradeHighs);
+    peak(&mut e, 161);
+    let d = e.dub.as_ref().unwrap();
+    assert_eq!(d.blend.bands, [0.; 3]);
+    assert!(!d.blend.open);
+}
+
+#[test]
+fn trade_echo_checks_the_receiving_band_when_the_tape_repeats() {
+    let send = |busy_on_reply| {
+        let mut e = stereo_pair(1, 5, |i, _, n| {
+            let gain = if i == 0 {
+                0.2
+            } else if n < 4800 && n / 1200 == if busy_on_reply { 3 } else { 1 } {
+                0.45
+            } else {
+                0.
+            };
+            gain * (0.53 * (n % 1200) as f32).sin()
+        });
+        e.command(Command::TradeMids);
+        e.dub.as_ref().unwrap().trade_send.as_ref().unwrap().level
+    };
+    let gap = send(false);
+    let busy = send(true);
+    assert!(
+        gap > busy * 1.25,
+        "same beat energy, gap {gap}, busy {busy}"
+    );
+}

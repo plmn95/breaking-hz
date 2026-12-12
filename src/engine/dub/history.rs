@@ -131,7 +131,17 @@ impl Dub {
             let edge = |n: usize| (n as f64 * 4. * self.beat).round() as usize;
             let (start, end) = (edge(next - 2), edge(next));
             if start >= self.history.valid_from && end < self.end {
+                // Arming stops automation. Finish any tap that arrived just
+                // before L, including taps in the very same audio buffer.
+                let trades = self.blend.moves.map(|m| m.filter(|m| m.trade));
                 self.hold();
+                self.blend.moves = trades;
+                if let Some(mid) = trades[1] {
+                    self.blend.bias = mid.to;
+                }
+                if let Some(high) = trades[2] {
+                    self.blend.high = high.to;
+                }
                 self.history.seam = Some((end, end - start));
                 break;
             }
