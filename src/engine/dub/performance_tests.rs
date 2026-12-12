@@ -371,6 +371,20 @@ fn deadlines_and_weak_evidence() {
     assert_eq!((p.reason, p.exit), (0, 10 * BAR - 1));
 }
 
+#[track_caller]
+fn assert_stereo(actual: &[Stereo], expected: &[Stereo], start: usize, context: &str) {
+    assert_eq!(actual.len(), expected.len(), "{context} frame count");
+    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+        if a != e {
+            let frame = start + i;
+            let difference = [a[0] - e[0], a[1] - e[1]];
+            panic!(
+                "{context} frame {frame}, expected {e:?}, actual {a:?}, difference {difference:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn loop_repeats_stereo_output_and_returns_without_skipping() {
     for tap in [1, 2 * BAR - 1, 2 * BAR, 2 * BAR + 1] {
@@ -389,7 +403,12 @@ fn loop_repeats_stereo_output_and_returns_without_skipping() {
         let mut replay = Vec::new();
         e.render_stereo(2 * BAR, |s| replay.push(s));
         assert_eq!(replay[0], live[seam - 1]);
-        assert!(replay[64..] == live[seam - 2 * BAR + 64..], "mix at {tap}");
+        assert_stereo(
+            &replay[64..],
+            &live[seam - 2 * BAR + 64..],
+            64,
+            &format!("mix at {tap}"),
+        );
         assert!(
             replay
                 .iter()
@@ -503,6 +522,58 @@ fn smooth_mid_bar_request_trades_bass_on_a_downbeat() {
     peak(&mut e, 3 * BEAT);
     let balance = e.dub.as_ref().unwrap().blend.bands[0];
     assert!((0.49..0.51).contains(&balance), "B bass share {balance}");
+}
+
+#[test]
+fn pausing_across_a_seam_fades_once_and_resumes_smoothly() {
+    for lead in [1, 32, 63] {
+        let mut e = pair(|_, _, _| 0.6);
+        e.command(Command::LoopMix);
+        peak(&mut e, 2 * BAR - lead);
+        e.command(Command::DubToggle);
+        let mut last = 0.;
+        e.render_stereo(lead, |s| last = s[0]);
+        e.render_stereo(1, |s| {
+            assert!(
+                (s[0] - last).abs() < 0.01,
+                "pause {lead} frames before seam, {last} to {}",
+                s[0]
+            );
+        });
+        peak(&mut e, 64);
+        assert!(e.dub.as_ref().unwrap().history.active());
+        e.command(Command::DubToggle);
+        e.command(Command::LoopMix);
+        let left = e.dub.as_ref().unwrap().history.behind();
+        e.render_stereo(left, |s| last = s[0]);
+        e.render_stereo(64, |s| {
+            assert!(
+                (s[0] - last).abs() < 0.02,
+                "release after {lead}, {last} to {}",
+                s[0]
+            );
+            last = s[0];
+        });
+        assert!(last > 0.2);
+    }
+}
+
+#[test]
+fn reversing_a_hold_keeps_the_fading_echo_on_its_source() {
+    let first = |reverse| {
+        let mut e = arrangement(1, 6, |_, _| 0.5);
+        e.command(Command::Transition(Pace::Smart));
+        peak(&mut e, 3 * BEAT + BEAT / 4);
+        assert!(e.dub.as_ref().unwrap().throw_level > 0.5);
+        e.command(Command::Hold);
+        if reverse {
+            e.command(Command::Steer(false));
+        }
+        let mut first = [0.; 2];
+        e.render_stereo(1, |s| first = s);
+        first
+    };
+    assert_eq!(first(true), first(false));
 }
 
 #[test]
@@ -737,7 +808,5 @@ fn kept_sampler_owns_the_send_through_the_bass_change() {
         assert!(e.dub.as_ref().unwrap().held);
         audio
     };
-    for (i, (wet, dry)) in render(false).into_iter().zip(render(true)).enumerate() {
-        assert_eq!(wet, dry, "frame {i}");
-    }
+    assert_stereo(&render(false), &render(true), 0, "kept sampler");
 }

@@ -142,6 +142,7 @@ pub(super) struct Dub {
     last_enter: Option<usize>,
     pub auto_echo: bool,
     throw_level: f32,
+    throw_deck: usize,
     suggestion: Option<transition::Plan>,
     master: master::Master,
     impact: Option<usize>,
@@ -216,6 +217,7 @@ impl Dub {
             last_enter: None,
             auto_echo: true,
             throw_level: 0.,
+            throw_deck: 0,
             suggestion: None,
             master: master::Master::new(rate as f32, [0.; 2]),
             impact: None,
@@ -619,7 +621,7 @@ impl Dub {
             | bands[2] << 16
             | (b.open as u64) << 24
             | (b.finish as u64) << 25
-            | ((if b.open { b.target_b } else { b.bands[1] < 0.5 }) as u64) << 26
+            | (self.destination() as u64) << 26
             | (b.moves[0].is_some() as u64) << 28
             | (self.master.enabled as u64) << 29
             | ((self.impact.is_some() && !self.cancel_repeat) as u64) << 30
@@ -820,6 +822,11 @@ impl Dub {
         self.master.update(meter_decay * meter_decay);
         let mut bed = [0.; 2];
         let throw = self.echo_throw();
+        // During the fade-out a new steering command can reverse the
+        // destination. Keep the retiring send and attenuation on its source.
+        if throw > 0. {
+            self.throw_deck = usize::from(!self.blend.target_b);
+        }
         slide(&mut self.throw_level, throw, step);
         let mut echo_send = [0.; 2];
         let mut outgoing = [0.; 2];
@@ -840,7 +847,7 @@ impl Dub {
                     mid * (body - bass),
                     hi * (x - body),
                 ];
-                if i == usize::from(!self.blend.target_b) && self.throw_level > 0. {
+                if i == self.throw_deck && self.throw_level > 0. {
                     echo_send[c] = gain * self.throw_level * (bands[1] + 0.25 * bands[2]);
                     bands[1] *= 1. - 0.58 * self.throw_level;
                     bands[2] *= 1. - 0.75 * self.throw_level;
