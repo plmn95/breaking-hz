@@ -150,7 +150,8 @@ least one beat after its cue. Both fade to a stop when either track ends.
 | 5 | Scatter the beat into syncopated quarter-beat slices |
 | 6 | Bloom into a sustained, modulated reverb wash |
 | 7 | Recall a Ghost of the outgoing deck from the last completed handoff |
-| 2 | Keep the sample and pattern on the next bar, or release into a tail |
+| 2 | Lock the pending or playing reply in phase, or release into a tail |
+| M | Bypass or restore Smart Master |
 | Esc | Fade out effects, forget captures and hold the current band balance |
 | 3 | Start a blend next bar, then press again to finish over two bars |
 | ← / → | Move mids and choose A / B as the finish destination |
@@ -166,11 +167,33 @@ Compact mode shows B’s percentages. Watch the named destination before pressin
 **3** again. Steering locks during the finish. After the handoff, **3** opens the return blend. Manual
 trims persist through handoffs. Leaving restores the mixer settings.
 
+On the second **3**, watch for **Smooth** or **Drop** and the destination.
+Both finishes take two bars. The loader measures bass and full-band power
+in roughly 5 ms blocks. At Finish, the player checks the incoming record at
+the matched midpoint downbeat. A sharp onset followed by two stronger beats
+can trigger Drop. You’ll hear two short, tapered sixteenth-note repeats of
+the outgoing deck just before the bass lands. Weak evidence, an isolated
+hit, insufficient audio or an active reply keeps the smooth bass crossfade.
+Manual gestures take priority. **Esc** cancels the finish. This depends on
+accurate grids and can miss gradual or offbeat drops.
+
+The bottom segments show A in cyan and B in pink after band blending,
+volume and low EQ. L/M/H stand for low, mid and high. The center shows
+output peak and dynamic gain reduction in dB. **Smart Master** starts on
+each time you enter Playground. It compares active 200 ms windows and
+cuts only the louder deck by up to 4 dB. It never boosts quiet sections.
+Sustained extra power from overlapping decks or effects can reduce the
+mix by another 2 dB, easing back on solo. **M** bypasses both adjustments.
+Peak protection stays on. These are power estimates, so use the trims
+to fine-tune the balance by ear.
+
 Tap **1**, **5** or **6** during a blend to sample what you hear from
 both records. The reply starts on the next beat. Tap the same key again
 during a reply to vary it. The amber waveform shows the repeating slices.
-Press **2** during the reply or up to two bars afterward to keep that
-sample and rhythm through a handoff. **7** uses the outgoing deck’s
+Press **2** before or during the reply to keep the sample and rhythm
+through a handoff. It wraps four beats from its own start, even off the
+bar. Up to two bars after it ends, **2** recalls it on the next beat.
+Press **2** again to release it into a tail. **7** uses the outgoing deck’s
 audible contribution during the finish and supports the same variation,
 Keep and Clear controls. A muted outgoing deck leaves no Ghost.
 Captures stay in memory for this performance only.
@@ -350,7 +373,9 @@ Grid choice tests cover both timelines, cancellation during playback,
 keyboard focus, cue retention and stale saves.
 Generated stereo WAVs exercise Playground key dispatch, distinct effects,
 muted-deck isolation, late Keep, both handoff directions, dry output after
-Clear, cue alignment, track end and the 36 × 12 scene.
+Clear, cue alignment, track end and the 36 × 12 scene. Generated signals
+also check off-bar wraps, Smooth and Drop timing, manual overrides,
+Smart Master bypass, band meters and resizing through 72 × 24.
 The Linux and macOS pull-request jobs build the app and run the suite without
 an audio device.
 

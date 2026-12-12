@@ -1,3 +1,4 @@
+mod analysis;
 pub mod demo;
 pub mod engine;
 mod folders;
@@ -24,9 +25,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::engine::{ChannelStatus, Command, Deck, Engine, Grid, Snapshot};
-use crate::local::{PreparedGrid, Stereo, TrackPosition};
+use crate::local::{PreparedGrid, TrackPosition};
 
-type LoadRequest = (Deck, Vec<Stereo>, Option<PreparedGrid>);
+type LoadRequest = (Deck, analysis::Analyzed, Option<PreparedGrid>);
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, I24, SampleFormat, SizedSample, StreamInstant};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -34,6 +35,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 const COMMAND_CAPACITY: usize = 32;
 
 struct Panel {
+    meters: AtomicU64,
     data: AtomicU64,
     revision: std::sync::atomic::AtomicU32,
     wave: [AtomicU64; 64],
@@ -41,6 +43,7 @@ struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            meters: AtomicU64::default(),
             data: AtomicU64::new(1 << 26),
             revision: Default::default(),
             wave: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -67,7 +70,7 @@ struct LoadResult {
     accepted: bool,
     armed: bool,
     drives_launch: bool,
-    buffer: Vec<Stereo>,
+    buffer: analysis::Analyzed,
 }
 
 #[derive(Clone, Copy)]
@@ -253,7 +256,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 let positions = engine.track_positions();
                 let armed = positions[deck as usize].armed;
                 let drives_launch = positions[1 - deck as usize].armed;
-                let accepted = engine.load_prepared(deck, &mut buffer, prep);
+                let accepted = engine.load_analyzed(deck, &mut buffer, prep);
                 Some((
                     slot,
                     LoadResult {
